@@ -258,7 +258,7 @@ private struct MockViewfinderCanvas: View {
             VStack {
                 HStack {
                     Text(model.position == .front ? "OV20B40 • MOCK" : (model.lens == .macro ? "SC202V • MOCK" : "S5KHM6 • MOCK"))
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .font(DesignTokens.Typography.miSans(size: 9.5, weight: .medium, monospacedDigits: true))
                         .foregroundColor(Color.white.opacity(0.28))
                     Spacer()
                 }

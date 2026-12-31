@@ -60,6 +60,20 @@ public enum CameraMode: String, CaseIterable, Identifiable, Equatable {
         default: return .fourByThree
         }
     }
+
+    /// Extracted HyperOS vector PDF asset name for More Modes grid (`ic_mode_*`).
+    public var iconAssetName: String {
+        switch self {
+        case .pro: return "cam_mode_pro"
+        case .video: return "cam_mode_video"
+        case .photo: return "cam_mode_photo"
+        case .portrait: return "cam_mode_portrait"
+        case .night: return "cam_mode_night"
+        case .ultraHD: return "cam_mode_108mp"
+        case .panorama: return "cam_mode_pano"
+        case .documents: return "cam_mode_doc"
+        }
+    }
 }
 
 public enum CameraFlashMode: String, CaseIterable, Equatable {
@@ -68,12 +82,13 @@ public enum CameraFlashMode: String, CaseIterable, Equatable {
     case on
     case torch
 
-    public var systemImage: String {
+    /// Extracted HyperOS top-bar vector PDF asset name (`ic_new_config_flash_*_top_mm.xml`).
+    public var iconAssetName: String {
         switch self {
-        case .off: return "bolt.slash.fill"
-        case .auto: return "bolt.badge.a.fill"
-        case .on: return "bolt.fill"
-        case .torch: return "flashlight.on.fill"
+        case .off: return "cam_flash_off"
+        case .auto: return "cam_flash_auto"
+        case .on: return "cam_flash_on"
+        case .torch: return "cam_flash_torch"
         }
     }
 
@@ -115,6 +130,15 @@ public enum CameraHDRMode: String, CaseIterable, Equatable {
     }
 
     public var isActive: Bool { self != .off }
+
+    /// Extracted HyperOS top-bar HDR vector PDF asset name.
+    public var iconAssetName: String {
+        switch self {
+        case .off: return "cam_hdr_off"
+        case .auto: return "cam_hdr_auto"
+        case .on: return "cam_hdr_on"
+        }
+    }
 }
 
 public enum CameraAspectRatio: String, CaseIterable, Equatable {
@@ -151,6 +175,16 @@ public enum CameraTimerDuration: Int, CaseIterable, Equatable {
 
     public var label: String {
         self == .off ? "Off" : "\(rawValue)s"
+    }
+
+    /// Extracted HyperOS top-bar timer vector PDF asset name (`ic_top_config_timer_*.xml`).
+    public var iconAssetName: String {
+        switch self {
+        case .off: return "cam_timer_off"
+        case .three: return "cam_timer_3s"
+        case .five: return "cam_timer_5s"
+        case .ten: return "cam_timer_10s"
+        }
     }
 
     public var next: CameraTimerDuration {

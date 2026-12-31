@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// Authentic HyperOS 2 frameless Pro Mode strip (`f7k.xml` + `f7r.xml`):
-/// - Optional left `34x34pt` Reset circle when any manual override is active.
+/// Strict 1:1 HyperOS 2 frameless Pro Mode strip (`layout/f7k.xml` + `layout/f7r.xml`):
+/// - Optional left `36x36pt` Reset button (`dimen/cbi`, `cam_pro_reset` `ic_beauty_out_reset_new.xml`)
 /// - Frameless horizontal columns (`WB`, `F`, `S`, `ISO`, `EV`):
-///   `13pt` value (`#FFFFFF` manual / `#7AFFFFFF` auto with `A` prefix) above `11pt` key label.
-/// - Inline HyperOS tick ruler tray when a parameter is selected.
+///   MiSans `13pt` value (`dimen/e8z`) + `8.5pt` `"A"` auto tag above MiSans `11pt` key (`dimen/e8x`)
+/// - Inline MIUIX `16pt` squircle tick ruler tray (`DesignTokens.Motion.controlToggle`)
 public struct ProControlsBar: View {
     @ObservedObject var state: CameraState
 
@@ -28,15 +28,20 @@ public struct ProControlsBar: View {
                     Button(action: resetAllPro) {
                         ZStack {
                             Circle()
-                                .fill(CamTheme.operationPillBg)
-                                .frame(width: 34, height: 34)
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(CamTheme.textPrimary)
+                                .fill(DesignTokens.Colors.operationFill12)
+                                .frame(
+                                    width: DesignTokens.ProBar.resetButtonSize,
+                                    height: DesignTokens.ProBar.resetButtonSize
+                                )
+                            CamVectorIcon(
+                                DesignTokens.Icons.proReset,
+                                size: 22,
+                                color: DesignTokens.Colors.textPrimary
+                            )
                         }
                     }
                     .buttonStyle(.plain)
-                    .padding(.leading, 6)
+                    .padding(.leading, DesignTokens.ProBar.resetButtonLeading)
                     .accessibilityLabel("Reset all Pro parameters")
                 }
 
@@ -44,7 +49,7 @@ public struct ProControlsBar: View {
                     let isSelected = (state.selectedProControl == field)
                     let isManual = field.isManual(for: state.proParams)
                     Button(action: {
-                        withAnimation(CamTheme.quickAnimation) {
+                        withAnimation(DesignTokens.Motion.controlToggle) {
                             state.selectedProControl = isSelected ? nil : field
                         }
                     }) {
@@ -52,32 +57,41 @@ public struct ProControlsBar: View {
                             HStack(spacing: 1) {
                                 if !isManual && field != .exposureBias {
                                     Text("A")
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundColor(isSelected ? CamTheme.accentYellow : CamTheme.textMuted)
+                                        .font(DesignTokens.Typography.proAutoTag)
+                                        .foregroundColor(
+                                            isSelected
+                                                ? DesignTokens.Colors.accentYellow
+                                                : DesignTokens.Colors.textMuted48
+                                        )
                                         .baselineOffset(3)
                                 }
                                 Text(field.formattedValue(for: state.proParams))
-                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .font(DesignTokens.Typography.proValue)
                                     .foregroundColor(
                                         isSelected
-                                            ? CamTheme.accentYellow
-                                            : (isManual ? CamTheme.textPrimary : CamTheme.textMuted)
+                                            ? DesignTokens.Colors.accentYellow
+                                            : (isManual ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.textMuted48)
                                     )
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.75)
                             }
 
                             Text(field.title)
-                                .font(.system(size: 11, weight: isSelected || isManual ? .semibold : .regular))
-                                .foregroundColor(isSelected || isManual ? CamTheme.accentYellow : CamTheme.textMuted)
+                                .font(DesignTokens.Typography.proKey)
+                                .foregroundColor(
+                                    isSelected || isManual
+                                        ? DesignTokens.Colors.accentYellow
+                                        : DesignTokens.Colors.textMuted48
+                                )
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, DesignTokens.ProBar.itemVerticalInset)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
+            .padding(.top, DesignTokens.ProBar.itemTopMargin)
             .padding(.horizontal, 10)
         }
         .padding(.bottom, 2)
@@ -101,32 +115,37 @@ public struct ProControlsBar: View {
             HStack {
                 Button(action: { state.resetSelectedProControl() }) {
                     Text(field == .exposureBias ? "0.0" : "Auto")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(field.isManual(for: state.proParams) ? CamTheme.textPrimary : CamTheme.accentYellow)
+                        .font(DesignTokens.Typography.miSans(size: 11.5, weight: .semibold))
+                        .foregroundColor(
+                            field.isManual(for: state.proParams)
+                                ? DesignTokens.Colors.textPrimary
+                                : DesignTokens.Colors.accentYellow
+                        )
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .background(CamTheme.operationPillBg)
-                        .clipShape(Capsule())
+                        .background(Capsule().fill(DesignTokens.Colors.operationFill12))
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
 
                 Text("\(field.title)  \(field.formattedValue(for: state.proParams))")
-                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(CamTheme.accentYellow)
+                    .font(DesignTokens.Typography.miSans(size: 12.5, weight: .semibold, monospacedDigits: true))
+                    .foregroundColor(DesignTokens.Colors.accentYellow)
 
                 Spacer()
 
                 Button(action: {
-                    withAnimation(CamTheme.quickAnimation) {
+                    withAnimation(DesignTokens.Motion.controlToggle) {
                         state.selectedProControl = nil
                     }
                 }) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(CamTheme.textSecondary)
-                        .frame(width: 28, height: 24)
+                    CamVectorIcon(
+                        DesignTokens.Icons.menuChevron,
+                        size: 20,
+                        color: DesignTokens.Colors.modeInactiveText
+                    )
+                    .frame(width: 28, height: 24)
                 }
                 .buttonStyle(.plain)
             }
@@ -136,8 +155,10 @@ public struct ProControlsBar: View {
                 .padding(.horizontal, 14)
         }
         .padding(.vertical, 8)
-        .background(CamTheme.panelScrim)
-        .cornerRadius(12)
+        .background(
+            RoundedRectangle(cornerRadius: DesignTokens.ProBar.rulerTrayCornerRadius, style: .continuous)
+                .fill(DesignTokens.Colors.proTrayScrim)
+        )
         .padding(.horizontal, 12)
     }
 
@@ -213,7 +234,7 @@ public struct ProControlsBar: View {
     }
 }
 
-/// GPU-lightweight HyperOS-style horizontal tick ruler.
+/// GPU-lightweight HyperOS horizontal tick ruler.
 private struct ProRulerSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -226,7 +247,7 @@ private struct ProRulerSlider: View {
                 ForEach(0..<max(ticks, 5), id: \.self) { i in
                     let isMajor = (i % 4 == 0)
                     Rectangle()
-                        .fill(isMajor ? CamTheme.textPrimary.opacity(0.65) : CamTheme.textMuted.opacity(0.55))
+                        .fill(isMajor ? DesignTokens.Colors.textPrimary.opacity(0.70) : DesignTokens.Colors.scaleTickMinor)
                         .frame(width: isMajor ? 1.2 : 0.8, height: isMajor ? 11 : 5)
                     if i < ticks - 1 {
                         Spacer(minLength: 0)
@@ -236,7 +257,7 @@ private struct ProRulerSlider: View {
             .frame(height: 12)
 
             Slider(value: $value, in: range, step: step)
-                .tint(CamTheme.accentYellow)
+                .tint(DesignTokens.Colors.accentYellow)
         }
     }
 }

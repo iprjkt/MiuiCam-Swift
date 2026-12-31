@@ -1,9 +1,11 @@
 import SwiftUI
 
-/// Authentic HyperOS 2 bottom capture dock (`f4p.xml`):
-/// - Left: `52x52pt` circular gallery thumbnail (`v9_thumbnail_layout`, `54dp` in APK)
-/// - Center: `74x74pt` outer white ring + tight `62x62pt` inner shutter disc (`CameraSnapView`)
-/// - Right: `50x50pt` `#1FFFFFFF` circular flip camera button (`v9_capture_picker_layout`, `54dp`)
+/// Strict 1:1 HyperOS 2 Bottom Capture Dock (`layout/f4p.xml` + `dimens.xml` `bpu..bqz`):
+/// - Left: `66pt` container / `54pt` circular gallery thumbnail (`dimen/bqz`, `dimen/bpu`, `cam_gallery` vector)
+/// - Center: `93pt` `CameraSnapView` (`dimen/bqn`), `74pt` ring (`4pt` stroke `dimen/bqm`), `61.8pt` Photo disc
+///   (`dimen/bqf`), `58.4pt` Video red disc (`dimen/bqk`, `#FB2020`), `25.5pt` stop squircle (`dimen/bqd`, `6pt` radius)
+/// - Right: `54pt` circular flip button (`dimen/bpz`, `#1FFFFFFF` fill, `cam_flip` `ic_vector_picker_cv.xml`)
+/// Zero SF Symbols; snappy `DesignTokens.Motion.shutterPress` & `controlToggle` springs.
 public struct ShutterButton: View {
     @ObservedObject var state: CameraState
     @State private var isPressed: Bool = false
@@ -13,59 +15,90 @@ public struct ShutterButton: View {
     }
 
     public var body: some View {
-        HStack {
+        HStack(alignment: .center) {
             leftAccessory
-                .frame(width: 58, height: 58)
+                .frame(
+                    width: DesignTokens.BottomDock.thumbnailOuterContainer,
+                    height: DesignTokens.BottomDock.thumbnailOuterContainer
+                )
 
             Spacer()
 
             shutterCore
+                .frame(
+                    width: DesignTokens.BottomDock.shutterContainerSize,
+                    height: DesignTokens.BottomDock.shutterContainerSize
+                )
 
             Spacer()
 
             rightAccessory
-                .frame(width: 58, height: 58)
+                .frame(
+                    width: DesignTokens.BottomDock.thumbnailOuterContainer,
+                    height: DesignTokens.BottomDock.thumbnailOuterContainer
+                )
         }
-        .padding(.horizontal, 32)
-        .frame(height: 94)
+        .padding(.horizontal, DesignTokens.BottomDock.horizontalPadding)
+        .frame(height: DesignTokens.BottomDock.shutterContainerSize)
     }
 
-    // MARK: - Center Concentric Shutter (tight HyperOS 2 ring/disc proportions)
+    // MARK: - Center Concentric Shutter (`CameraSnapView`)
 
     private var shutterCore: some View {
         Button(action: { state.handleShutterPressed() }) {
             ZStack {
                 Circle()
                     .stroke(
-                        state.mode == .pro ? CamTheme.accentYellow : CamTheme.textPrimary,
-                        lineWidth: 3.5
+                        state.mode == .pro
+                            ? DesignTokens.Colors.accentYellow
+                            : DesignTokens.Colors.textPrimary,
+                        lineWidth: DesignTokens.BottomDock.shutterRingLineWidth
                     )
-                    .frame(width: 74, height: 74)
+                    .frame(
+                        width: DesignTokens.BottomDock.shutterOuterDiameter,
+                        height: DesignTokens.BottomDock.shutterOuterDiameter
+                    )
 
                 if state.countdownRemaining > 0 {
                     Circle()
-                        .fill(CamTheme.accentYellow)
-                        .frame(width: 62, height: 62)
+                        .fill(DesignTokens.Colors.accentYellow)
+                        .frame(
+                            width: DesignTokens.BottomDock.shutterInnerPhotoDiameter,
+                            height: DesignTokens.BottomDock.shutterInnerPhotoDiameter
+                        )
                     Text("\(state.countdownRemaining)")
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundColor(CamTheme.canvasBlack)
+                        .font(DesignTokens.Typography.miSans(size: 26, weight: .bold, monospacedDigits: true))
+                        .foregroundColor(DesignTokens.Colors.canvasBlack)
                 } else if state.mode.isVideoMode {
                     RoundedRectangle(
-                        cornerRadius: state.isRecording ? 6 : 29,
+                        cornerRadius: state.isRecording
+                            ? DesignTokens.BottomDock.shutterStopCornerRadius
+                            : DesignTokens.BottomDock.shutterInnerVideoDiameter * 0.5,
                         style: .continuous
                     )
-                    .fill(CamTheme.recordRed)
+                    .fill(DesignTokens.Colors.recordRed)
                     .frame(
-                        width: state.isRecording ? 26 : 58,
-                        height: state.isRecording ? 26 : 58
+                        width: state.isRecording
+                            ? DesignTokens.BottomDock.shutterStopSquareSize
+                            : DesignTokens.BottomDock.shutterInnerVideoDiameter,
+                        height: state.isRecording
+                            ? DesignTokens.BottomDock.shutterStopSquareSize
+                            : DesignTokens.BottomDock.shutterInnerVideoDiameter
                     )
-                    .animation(CamTheme.quickAnimation, value: state.isRecording)
+                    .animation(DesignTokens.Motion.controlToggle, value: state.isRecording)
                 } else {
                     Circle()
-                        .fill(state.mode == .night ? CamTheme.accentYellow : CamTheme.textPrimary)
-                        .frame(width: 62, height: 62)
+                        .fill(
+                            state.mode == .night
+                                ? DesignTokens.Colors.accentYellow
+                                : DesignTokens.Colors.textPrimary
+                        )
+                        .frame(
+                            width: DesignTokens.BottomDock.shutterInnerPhotoDiameter,
+                            height: DesignTokens.BottomDock.shutterInnerPhotoDiameter
+                        )
                         .scaleEffect(isPressed || state.isCapturing ? 0.88 : 1.0)
-                        .animation(.easeOut(duration: 0.11), value: isPressed || state.isCapturing)
+                        .animation(DesignTokens.Motion.shutterPress, value: isPressed || state.isCapturing)
                 }
             }
             .contentShape(Circle())
@@ -83,7 +116,7 @@ public struct ShutterButton: View {
         .accessibilityLabel(state.mode.isVideoMode ? (state.isRecording ? "Stop recording" : "Start recording") : "Take photo")
     }
 
-    // MARK: - Left: 52pt Circular Gallery Thumbnail or Recording Pause
+    // MARK: - Left: 54pt Gallery Thumbnail or Recording Pause/Resume
 
     @ViewBuilder
     private var leftAccessory: some View {
@@ -91,40 +124,58 @@ public struct ShutterButton: View {
             Button(action: { state.toggleRecordingPause() }) {
                 ZStack {
                     Circle()
-                        .fill(CamTheme.operationPillBg)
-                        .frame(width: 50, height: 50)
-                    Image(systemName: state.isRecordingPaused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(CamTheme.textPrimary)
+                        .fill(DesignTokens.Colors.operationFill12)
+                        .frame(
+                            width: DesignTokens.BottomDock.thumbnailDiameter,
+                            height: DesignTokens.BottomDock.thumbnailDiameter
+                        )
+                    CamVectorIcon(
+                        state.isRecordingPaused ? DesignTokens.Icons.recPlay : DesignTokens.Icons.recPause,
+                        size: 22,
+                        color: DesignTokens.Colors.textPrimary
+                    )
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(state.isRecordingPaused ? "Resume recording" : "Pause recording")
         } else {
             Button(action: { state.showGallerySheet = true }) {
                 ZStack {
                     Circle()
-                        .fill(Color(white: 0.12))
-                        .frame(width: 52, height: 52)
+                        .fill(DesignTokens.Colors.operationFill12)
+                        .frame(
+                            width: DesignTokens.BottomDock.thumbnailDiameter,
+                            height: DesignTokens.BottomDock.thumbnailDiameter
+                        )
+
                     if let cg = state.latestCapture?.thumbnailImage {
                         Image(decorative: cg, scale: 1.0)
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 52, height: 52)
+                            .frame(
+                                width: DesignTokens.BottomDock.thumbnailDiameter,
+                                height: DesignTokens.BottomDock.thumbnailDiameter
+                            )
                             .clipShape(Circle())
                     } else {
-                        Image(systemName: "photo")
-                            .font(.system(size: 18, weight: .regular))
-                            .foregroundColor(CamTheme.textMuted)
+                        CamVectorIcon(
+                            DesignTokens.Icons.gallery,
+                            size: 24,
+                            color: DesignTokens.Colors.modeInactiveText
+                        )
                     }
                 }
-                .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1.0))
+                .overlay(
+                    Circle()
+                        .stroke(DesignTokens.Colors.hairlineWhite20, lineWidth: 1.0)
+                )
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open captured photos")
         }
     }
 
-    // MARK: - Right: 50pt Circular Flip Camera or Video Snapshot
+    // MARK: - Right: 54pt Flip Camera (`ic_vector_picker_cv.xml`) or Video Snapshot
 
     @ViewBuilder
     private var rightAccessory: some View {
@@ -132,10 +183,13 @@ public struct ShutterButton: View {
             Button(action: { state.captureVideoSnapshot() }) {
                 ZStack {
                     Circle()
-                        .fill(CamTheme.operationPillBg)
-                        .frame(width: 50, height: 50)
+                        .fill(DesignTokens.Colors.operationFill12)
+                        .frame(
+                            width: DesignTokens.BottomDock.flipButtonDiameter,
+                            height: DesignTokens.BottomDock.flipButtonDiameter
+                        )
                     Circle()
-                        .fill(CamTheme.textPrimary)
+                        .fill(DesignTokens.Colors.textPrimary)
                         .frame(width: 20, height: 20)
                 }
             }
@@ -145,13 +199,18 @@ public struct ShutterButton: View {
             Button(action: { state.toggleCameraPosition() }) {
                 ZStack {
                     Circle()
-                        .fill(CamTheme.operationPillBg)
-                        .frame(width: 50, height: 50)
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundColor(CamTheme.textPrimary)
-                        .rotationEffect(.degrees(state.position == .front ? 180 : 0))
-                        .animation(CamTheme.quickAnimation, value: state.position)
+                        .fill(DesignTokens.Colors.operationFill12)
+                        .frame(
+                            width: DesignTokens.BottomDock.flipButtonDiameter,
+                            height: DesignTokens.BottomDock.flipButtonDiameter
+                        )
+                    CamVectorIcon(
+                        DesignTokens.Icons.flipCamera,
+                        size: 32,
+                        color: DesignTokens.Colors.textPrimary
+                    )
+                    .rotationEffect(.degrees(state.position == .front ? 180 : 0))
+                    .animation(DesignTokens.Motion.controlToggle, value: state.position)
                 }
             }
             .buttonStyle(.plain)

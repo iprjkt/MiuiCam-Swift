@@ -218,15 +218,13 @@ private struct MtkHALPreviewView: View {
                     .scaledToFill()
             } else {
                 VStack(spacing: 6) {
-                    Image(systemName: "camera.metering.matrix")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundColor(CamTheme.accentYellow)
+                    CamVectorIcon(DesignTokens.Icons.modePhoto, size: 32, color: DesignTokens.Colors.accentYellow)
                     Text(model.activeSensorName)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundColor(CamTheme.textPrimary)
+                        .font(DesignTokens.Typography.miSans(size: 12, weight: .semibold, monospacedDigits: true))
+                        .foregroundColor(DesignTokens.Colors.textPrimary)
                     Text(model.daemonConnected ? "Streaming CAMSV2 RAW10..." : "Waiting for mtkcamd")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(CamTheme.textMuted)
+                        .font(DesignTokens.Typography.miSans(size: 10.5, weight: .regular))
+                        .foregroundColor(DesignTokens.Colors.textMuted48)
                 }
             }
         }

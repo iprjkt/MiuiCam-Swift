@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// Root camera view modeled after HyperOS 2 Camera (`MiuiCamera`):
-/// - Minimal Top Bar with centered chevron opening `TopMenuSheet` overlay (no layout jump)
-/// - Edge-to-edge framed viewfinder with tap-to-focus, pinch zoom, horizontal mode swipe,
-///   bottom-centered `ZoomSelector`, and optional floating macro badge
-/// - Bottom pure-black AMOLED dock with optional frameless `ProControlsBar`, side-fading
-///   `ModeCarousel` (plus More Modes sheet), and concentric `ShutterButton` dock.
+/// Root camera view adhering strictly to HyperOS 2 / MIUIX (`DesignTokens` + MiSans + 35 extracted APK vectors):
+/// - Zero SF Symbols across all primary & secondary controls
+/// - Top Bar (`48pt`) + `TopMenuSheet` (`36pt` bottom squircle overlay)
+/// - Edge-to-edge viewfinder with tap-to-focus (`68pt` reticle + `cam_focus_sun`), pinch zoom,
+///   horizontal mode swipe, centered `ZoomSelector`, and bottom-right floating `cam_macro` + `cam_filter` pills
+/// - Pure-black AMOLED bottom dock with optional frameless `ProControlsBar`, `ModeCarousel` (plus More Modes
+///   squircle sheet), and exact-proportion `ShutterButton` dock above the home indicator safe area.
 public struct CameraRootView: View {
     @ObservedObject var state: CameraState
     @State private var pinchBaseZoom: CGFloat = 1.0
@@ -18,7 +19,7 @@ public struct CameraRootView: View {
 
     public var body: some View {
         ZStack {
-            CamTheme.canvasBlack.ignoresSafeArea()
+            DesignTokens.Colors.canvasBlack.ignoresSafeArea()
 
             VStack(spacing: 0) {
                 TopControlBar(state: state)
@@ -28,12 +29,11 @@ public struct CameraRootView: View {
                     viewfinderRegion
                         .zIndex(1)
 
-                    // Top Menu Sheet overlays viewfinder top without shifting layout (like HyperOS 2)
                     if state.isTopDrawerExpanded {
-                        Color.black.opacity(0.35)
+                        DesignTokens.Colors.modalScrim
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                withAnimation(CamTheme.quickAnimation) {
+                                withAnimation(DesignTokens.Motion.sheetExit) {
                                     state.isTopDrawerExpanded = false
                                 }
                             }
@@ -50,7 +50,6 @@ public struct CameraRootView: View {
                     .zIndex(10)
             }
 
-            // More Modes bottom overlay panel (f8e.xml more_mode_panel)
             if showMoreModesPanel {
                 moreModesOverlay
                     .zIndex(40)
@@ -75,7 +74,7 @@ public struct CameraRootView: View {
             let frameSize = fittedViewfinderSize(in: geo.size)
 
             ZStack {
-                CamTheme.canvasBlack
+                DesignTokens.Colors.canvasBlack
 
                 ZStack {
                     state.backend.previewView
@@ -113,45 +112,46 @@ public struct CameraRootView: View {
                         recordingTimerPill
                     } else if let banner = state.statusBanner {
                         Text(banner)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(CamTheme.accentYellow)
+                            .font(DesignTokens.Typography.miSans(size: 12.5, weight: .semibold))
+                            .foregroundColor(DesignTokens.Colors.accentYellow)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
-                            .background(CamTheme.capsuleDark)
-                            .clipShape(Capsule())
+                            .background(Capsule().fill(DesignTokens.Colors.capsuleTipBackground))
                             .transition(.opacity)
                     }
 
                     Spacer()
 
-                    // Bottom viewfinder overlay row: centered ZoomSelector + subtle right Macro pill
-                    ZStack {
+                    // Bottom viewfinder bar: centered ZoomSelector + bottom-right floating Macro & Filter pills
+                    ZStack(alignment: .bottom) {
                         if !state.activeZoomPresets.isEmpty && state.mode != .panorama && state.mode != .ultraHD {
                             ZoomSelector(state: state)
                         }
 
-                        if state.capabilities.supportsMacroLens && state.position == .rear && !state.isRecording {
+                        if !state.isRecording {
                             HStack {
-                                Spacer()
-                                Button(action: { state.toggleMacroLens() }) {
-                                    Image(systemName: "camera.macro")
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundColor(state.lens == .macro ? CamTheme.accentYellow : CamTheme.textPrimary)
-                                        .frame(width: 34, height: 34)
-                                        .background(CamTheme.zoomCapsuleBg)
-                                        .clipShape(Circle())
-                                        .overlay(
-                                            Circle()
-                                                .stroke(
-                                                    state.lens == .macro ? CamTheme.accentYellow : CamTheme.zoomCapsuleStroke,
-                                                    lineWidth: 0.75
-                                                )
-                                        )
+                                if state.capabilities.supportsMacroLens && state.position == .rear {
+                                    floatingCornerPill(
+                                        icon: DesignTokens.Icons.macro,
+                                        active: state.lens == .macro,
+                                        accessibilityLabel: "Toggle Macro Lens"
+                                    ) {
+                                        state.toggleMacroLens()
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Toggle Macro Lens")
+
+                                Spacer()
+
+                                floatingCornerPill(
+                                    icon: DesignTokens.Icons.filter,
+                                    active: false,
+                                    accessibilityLabel: "Filters"
+                                ) {
+                                    state.showTransientBanner("Filters: Original")
+                                }
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, DesignTokens.TopBar.horizontalPadding)
+                            .frame(height: DesignTokens.ZoomPill.pillHeight)
                         }
                     }
                     .padding(.bottom, 12)
@@ -162,15 +162,47 @@ public struct CameraRootView: View {
         }
     }
 
+    private func floatingCornerPill(
+        icon: String,
+        active: Bool,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(DesignTokens.Colors.zoomCapsuleBackground)
+                    .overlay(
+                        Circle()
+                            .stroke(
+                                active ? DesignTokens.Colors.accentYellow : DesignTokens.Colors.operationFill12,
+                                lineWidth: 0.75
+                            )
+                    )
+                    .frame(
+                        width: DesignTokens.ZoomPill.sideActionDiameter,
+                        height: DesignTokens.ZoomPill.sideActionDiameter
+                    )
+                CamVectorIcon(
+                    icon,
+                    size: 24,
+                    color: active ? DesignTokens.Colors.accentYellow : DesignTokens.Colors.textPrimary
+                )
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
     private var bottomDock: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 4) {
             if state.mode.supportsProControls {
                 ProControlsBar(state: state)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
             ModeCarousel(state: state) {
-                withAnimation(CamTheme.quickAnimation) {
+                withAnimation(DesignTokens.Motion.sheetEnter) {
                     showMoreModesPanel = true
                 }
             }
@@ -178,31 +210,34 @@ public struct CameraRootView: View {
             ShutterButton(state: state)
         }
         .padding(.top, 2)
-        .padding(.bottom, 4)
-        .background(CamTheme.canvasBlack)
+        .padding(.bottom, DesignTokens.BottomDock.bottomSafeMargin)
+        .background(DesignTokens.Colors.canvasBlack)
     }
 
-    // MARK: - More Modes Overlay (`more_mode_panel`)
+    // MARK: - More Modes Overlay (`layout/f8e.xml` `more_mode_panel`)
 
     private var moreModesOverlay: some View {
         ZStack(alignment: .bottom) {
-            Color.black.opacity(0.55)
+            DesignTokens.Colors.modalScrim
                 .ignoresSafeArea()
                 .onTapGesture {
-                    withAnimation(CamTheme.quickAnimation) {
+                    withAnimation(DesignTokens.Motion.sheetExit) {
                         showMoreModesPanel = false
                     }
                 }
 
             VStack(spacing: 16) {
                 Capsule()
-                    .fill(Color.white.opacity(0.30))
-                    .frame(width: 32, height: 4)
-                    .padding(.top, 10)
+                    .fill(DesignTokens.Colors.handleWhite30)
+                    .frame(
+                        width: DesignTokens.ModeBar.dragBarWidth,
+                        height: DesignTokens.ModeBar.dragBarHeight
+                    )
+                    .padding(.top, 12)
 
                 Text("Camera Modes")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(CamTheme.textPrimary)
+                    .font(DesignTokens.Typography.miSans(size: 14, weight: .semibold))
+                    .foregroundColor(DesignTokens.Colors.textPrimary)
 
                 let cols = [
                     GridItem(.flexible(), spacing: 12),
@@ -215,51 +250,54 @@ public struct CameraRootView: View {
                         let selected = (item == state.mode)
                         Button(action: {
                             state.selectMode(item)
-                            withAnimation(CamTheme.quickAnimation) {
+                            withAnimation(DesignTokens.Motion.sheetExit) {
                                 showMoreModesPanel = false
                             }
                         }) {
                             VStack(spacing: 8) {
                                 ZStack {
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .fill(selected ? CamTheme.accentYellow.opacity(0.20) : CamTheme.operationPillBg)
-                                        .frame(width: 56, height: 56)
-                                    Image(systemName: iconForMode(item))
-                                        .font(.system(size: 20, weight: .medium))
-                                        .foregroundColor(selected ? CamTheme.accentYellow : CamTheme.textPrimary)
+                                    RoundedRectangle(
+                                        cornerRadius: DesignTokens.ModeBar.moreModesTileRadius,
+                                        style: .continuous
+                                    )
+                                    .fill(
+                                        selected
+                                            ? DesignTokens.Colors.accentYellow.opacity(0.20)
+                                            : DesignTokens.Colors.operationFill12
+                                    )
+                                    .frame(width: 56, height: 56)
+
+                                    CamVectorIcon(
+                                        item.iconAssetName,
+                                        size: 28,
+                                        color: selected
+                                            ? DesignTokens.Colors.accentYellow
+                                            : DesignTokens.Colors.textPrimary
+                                    )
                                 }
                                 Text(item.rawValue)
-                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                                    .foregroundColor(selected ? CamTheme.accentYellow : CamTheme.textSecondary)
+                                    .font(DesignTokens.Typography.miSans(size: 11.5, weight: selected ? .semibold : .medium))
+                                    .foregroundColor(
+                                        selected
+                                            ? DesignTokens.Colors.accentYellow
+                                            : DesignTokens.Colors.modeInactiveText
+                                    )
                                     .lineLimit(1)
                             }
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, DesignTokens.ModeBar.moreModesGridPadding)
                 .padding(.bottom, 28)
             }
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(CamTheme.topMenuSurface)
+                RoundedRectangle(cornerRadius: 32, style: .continuous)
+                    .fill(DesignTokens.Colors.topMenuSheetSurface)
             )
             .padding(.horizontal, 6)
             .transition(.move(edge: .bottom).combined(with: .opacity))
-        }
-    }
-
-    private func iconForMode(_ mode: CameraMode) -> String {
-        switch mode {
-        case .pro: return "slider.horizontal.3"
-        case .video: return "video.fill"
-        case .photo: return "camera.fill"
-        case .portrait: return "person.crop.rectangle"
-        case .night: return "moon.stars.fill"
-        case .ultraHD: return "sparkles.rectangle.stack"
-        case .panorama: return "pano.fill"
-        case .documents: return "doc.text.viewfinder"
         }
     }
 
@@ -268,16 +306,15 @@ public struct CameraRootView: View {
     private var recordingTimerPill: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(state.isRecordingPaused ? CamTheme.accentAmber : CamTheme.recordRed)
+                .fill(state.isRecordingPaused ? DesignTokens.Colors.accentAmber : DesignTokens.Colors.recordRed)
                 .frame(width: 8, height: 8)
             Text(state.formattedRecordingTime)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .foregroundColor(CamTheme.textPrimary)
+                .font(DesignTokens.Typography.timerBadge)
+                .foregroundColor(DesignTokens.Colors.textPrimary)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(CamTheme.capsuleDark)
-        .clipShape(Capsule())
+        .background(Capsule().fill(DesignTokens.Colors.capsuleTipBackground))
     }
 
     private var panoramaGuideOverlay: some View {
@@ -285,14 +322,16 @@ public struct CameraRootView: View {
             Spacer()
             ZStack {
                 Rectangle()
-                    .fill(CamTheme.capsuleDark)
+                    .fill(DesignTokens.Colors.capsuleTipBackground)
                     .frame(height: 54)
                 Rectangle()
-                    .fill(CamTheme.accentYellow.opacity(0.85))
+                    .fill(DesignTokens.Colors.accentYellow.opacity(0.85))
                     .frame(height: 1.5)
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundColor(CamTheme.accentYellow)
+                CamVectorIcon(
+                    DesignTokens.Icons.panoArrow,
+                    size: 22,
+                    color: DesignTokens.Colors.accentYellow
+                )
             }
             .padding(.horizontal, 24)
             Spacer()
@@ -336,7 +375,7 @@ public struct CameraRootView: View {
                 let dx = value.translation.width
                 let dy = value.translation.height
                 if dy > 56 && abs(dy) > abs(dx) * 1.4 {
-                    withAnimation(CamTheme.quickAnimation) {
+                    withAnimation(DesignTokens.Motion.sheetEnter) {
                         state.isTopDrawerExpanded = true
                     }
                     return
@@ -393,27 +432,32 @@ private struct FocusReticleView: View {
 
         HStack(spacing: 8) {
             Circle()
-                .stroke(CamTheme.accentYellow, lineWidth: 1.5)
-                .frame(width: 64, height: 64)
+                .stroke(DesignTokens.Colors.accentYellow, lineWidth: 1.5)
+                .frame(
+                    width: DesignTokens.FocusReticle.reticleDiameter,
+                    height: DesignTokens.FocusReticle.reticleDiameter
+                )
                 .overlay(
                     Circle()
-                        .fill(CamTheme.accentYellow.opacity(0.85))
+                        .fill(DesignTokens.Colors.accentYellow.opacity(0.85))
                         .frame(width: 3.5, height: 3.5)
                 )
 
             VStack(spacing: 2) {
-                Image(systemName: "sun.max.fill")
-                    .font(.system(size: 13))
-                    .foregroundColor(CamTheme.accentAmber)
+                CamVectorIcon(
+                    DesignTokens.Icons.focusSun,
+                    size: DesignTokens.FocusReticle.sunIconSize,
+                    color: DesignTokens.Colors.accentAmber
+                )
                 if abs(exposureBiasEV) >= 0.05 {
                     Text(String(format: "%+.1f", exposureBiasEV))
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(CamTheme.accentYellow)
+                        .font(DesignTokens.Typography.miSans(size: 10, weight: .semibold, monospacedDigits: true))
+                        .foregroundColor(DesignTokens.Colors.accentYellow)
                 }
             }
         }
-        .position(x: min(max(px, 46), containerSize.width - 46),
-                  y: min(max(py, 46), containerSize.height - 46))
+        .position(x: min(max(px, 48), containerSize.width - 48),
+                  y: min(max(py, 48), containerSize.height - 48))
         .allowsHitTesting(false)
     }
 }
@@ -427,18 +471,20 @@ private struct GalleryReviewSheet: View {
     var body: some View {
         NavigationView {
             ZStack {
-                CamTheme.canvasBlack.ignoresSafeArea()
+                DesignTokens.Colors.canvasBlack.ignoresSafeArea()
                 if state.capturedItems.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundColor(CamTheme.textMuted)
+                    VStack(spacing: 12) {
+                        CamVectorIcon(
+                            DesignTokens.Icons.gallery,
+                            size: 40,
+                            color: DesignTokens.Colors.textMuted48
+                        )
                         Text("No Captures Yet")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(CamTheme.textPrimary)
+                            .font(DesignTokens.Typography.miSans(size: 16, weight: .semibold))
+                            .foregroundColor(DesignTokens.Colors.textPrimary)
                         Text("Captured photos appear here and are written to DCIM when writable.")
-                            .font(.system(size: 13))
-                            .foregroundColor(CamTheme.textSecondary)
+                            .font(DesignTokens.Typography.miSans(size: 13, weight: .regular))
+                            .foregroundColor(DesignTokens.Colors.modeInactiveText)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 32)
                     }
@@ -450,22 +496,21 @@ private struct GalleryReviewSheet: View {
                                     .resizable()
                                     .scaledToFill()
                                     .frame(width: 56, height: 56)
-                                    .cornerRadius(8)
-                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.summary)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(CamTheme.textPrimary)
+                                    .font(DesignTokens.Typography.miSans(size: 13.5, weight: .semibold))
+                                    .foregroundColor(DesignTokens.Colors.textPrimary)
                                 if let path = item.fileURL?.path {
                                     Text(path)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundColor(CamTheme.textMuted)
+                                        .font(DesignTokens.Typography.miSans(size: 11, weight: .regular, monospacedDigits: true))
+                                        .foregroundColor(DesignTokens.Colors.textMuted48)
                                         .lineLimit(1)
                                 }
                             }
                         }
-                        .listRowBackground(Color(white: 0.08))
+                        .listRowBackground(DesignTokens.Colors.miuixSurfaceContainer)
                     }
                     .scrollContentBackground(.hidden)
                 }
@@ -475,7 +520,8 @@ private struct GalleryReviewSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") { dismiss() }
-                        .foregroundColor(CamTheme.accentYellow)
+                        .font(DesignTokens.Typography.miSans(size: 15, weight: .semibold))
+                        .foregroundColor(DesignTokens.Colors.accentYellow)
                 }
             }
         }
@@ -490,13 +536,13 @@ private struct CameraSettingsSheet: View {
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("Backend & Hardware")) {
+                Section(header: Text("Backend & Hardware").font(DesignTokens.Typography.miSans(size: 12, weight: .medium))) {
                     row("Active Backend", state.capabilities.kind.rawValue)
                     row("Sensor Pipeline", state.capabilities.sensorDescription)
                     row("Endpoint", state.capabilities.diagnosticsEndpoint)
                 }
 
-                Section(header: Text("Viewfinder")) {
+                Section(header: Text("Viewfinder").font(DesignTokens.Typography.miSans(size: 12, weight: .medium))) {
                     Toggle("Rule-of-Thirds Grid", isOn: $state.gridEnabled)
                     Toggle("AI Scene Detection", isOn: $state.aiEnabled)
                     Toggle("Pro RAW10 Capture", isOn: Binding(
@@ -510,7 +556,8 @@ private struct CameraSettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done") { dismiss() }
-                        .foregroundColor(CamTheme.accentYellow)
+                        .font(DesignTokens.Typography.miSans(size: 15, weight: .semibold))
+                        .foregroundColor(DesignTokens.Colors.accentYellow)
                 }
             }
         }
@@ -520,9 +567,10 @@ private struct CameraSettingsSheet: View {
     private func row(_ key: String, _ value: String) -> some View {
         HStack {
             Text(key)
+                .font(DesignTokens.Typography.miSans(size: 14, weight: .regular))
             Spacer()
             Text(value)
-                .font(.system(size: 12, design: .monospaced))
+                .font(DesignTokens.Typography.miSans(size: 12, weight: .medium, monospacedDigits: true))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
         }

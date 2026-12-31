@@ -30,6 +30,10 @@
     <string>MiuiCam-Swift accesses the microphone to record audio during video capture.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>MiuiCam-Swift saves captured photos and videos to your photo library.</string>
+    <key>UIAppFonts</key>
+    <array>
+        <string>MiSansLatinVF.ttf</string>
+    </array>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>
