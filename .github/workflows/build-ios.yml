@@ -1,0 +1,60 @@
+name: Build MiuiCam-Swift (iOS 16.5 arm64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode & install XcodeGen
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release arm64 app (iOS 16.5)
+        run: |
+          xcodebuild \
+            -project MiuiCam-Swift.xcodeproj \
+            -scheme MiuiCam-Swift \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=16.5 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            SYMROOT="$PWD/build" \
+            build
+
+      - name: Ad-hoc sign & package IPA for HakiOS / TrollStore
+        run: |
+          APP_PATH="build/Release-iphoneos/MiuiCam-Swift.app"
+          test -d "$APP_PATH"
+          codesign --force --deep --sign - "$APP_PATH"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -qry ../MiuiCam-Swift-ios16.5-arm64.ipa Payload)
+          ls -lh MiuiCam-Swift-ios16.5-arm64.ipa
+          shasum -a 256 MiuiCam-Swift-ios16.5-arm64.ipa
+
+      - name: Upload MiuiCam-Swift IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiuiCam-Swift-ios16.5-arm64
+          path: MiuiCam-Swift-ios16.5-arm64.ipa
+          retention-days: 30

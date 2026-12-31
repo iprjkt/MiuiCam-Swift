@@ -1,0 +1,32 @@
+name: MiuiCam-Swift
+options:
+  bundleIdPrefix: com.iprjkt
+  deploymentTarget:
+    iOS: "16.5"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.5"
+    TARGETED_DEVICE_FAMILY: "1"
+    ARCHS: arm64
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_BITCODE: "NO"
+targets:
+  MiuiCam-Swift:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.5"
+    sources:
+      - path: Sources
+        excludes:
+          - Resources/Info.plist
+    settings:
+      base:
+        INFOPLIST_FILE: Sources/Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        PRODUCT_BUNDLE_IDENTIFIER: com.iprjkt.miuicam-swift
+        PRODUCT_NAME: MiuiCam-Swift
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
