@@ -1,11 +1,16 @@
 import SwiftUI
 
-/// Root camera view assembling TopControlBar, framed Viewfinder + gestures, ZoomSelector,
-/// ProControlsBar, ModeCarousel, and bottom ShutterButton dock.
+/// Root camera view modeled after HyperOS 2 Camera (`MiuiCamera`):
+/// - Minimal Top Bar with centered chevron opening `TopMenuSheet` overlay (no layout jump)
+/// - Edge-to-edge framed viewfinder with tap-to-focus, pinch zoom, horizontal mode swipe,
+///   bottom-centered `ZoomSelector`, and optional floating macro badge
+/// - Bottom pure-black AMOLED dock with optional frameless `ProControlsBar`, side-fading
+///   `ModeCarousel` (plus More Modes sheet), and concentric `ShutterButton` dock.
 public struct CameraRootView: View {
     @ObservedObject var state: CameraState
     @State private var pinchBaseZoom: CGFloat = 1.0
     @State private var isPinching: Bool = false
+    @State private var showMoreModesPanel: Bool = false
 
     public init(state: CameraState) {
         self.state = state
@@ -17,13 +22,38 @@ public struct CameraRootView: View {
 
             VStack(spacing: 0) {
                 TopControlBar(state: state)
-                    .zIndex(20)
+                    .zIndex(30)
 
-                viewfinderRegion
-                    .zIndex(1)
+                ZStack(alignment: .top) {
+                    viewfinderRegion
+                        .zIndex(1)
+
+                    // Top Menu Sheet overlays viewfinder top without shifting layout (like HyperOS 2)
+                    if state.isTopDrawerExpanded {
+                        Color.black.opacity(0.35)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(CamTheme.quickAnimation) {
+                                    state.isTopDrawerExpanded = false
+                                }
+                            }
+                            .zIndex(20)
+
+                        TopMenuSheet(state: state)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .zIndex(25)
+                    }
+                }
+                .clipped()
 
                 bottomDock
                     .zIndex(10)
+            }
+
+            // More Modes bottom overlay panel (f8e.xml more_mode_panel)
+            if showMoreModesPanel {
+                moreModesOverlay
+                    .zIndex(40)
             }
         }
         .preferredColorScheme(.dark)
@@ -77,7 +107,7 @@ public struct CameraRootView: View {
                 .simultaneousGesture(viewfinderPinchGesture)
                 .simultaneousGesture(viewfinderModeSwipeGesture)
 
-                // Top-center live video recording timer or transient status pill
+                // Top-center recording timer or transient status pill + bottom zoom row
                 VStack(spacing: 8) {
                     if state.isRecording {
                         recordingTimerPill
@@ -94,10 +124,37 @@ public struct CameraRootView: View {
 
                     Spacer()
 
-                    if !state.activeZoomPresets.isEmpty && state.mode != .panorama && state.mode != .ultraHD {
-                        ZoomSelector(state: state)
-                            .padding(.bottom, 12)
+                    // Bottom viewfinder overlay row: centered ZoomSelector + subtle right Macro pill
+                    ZStack {
+                        if !state.activeZoomPresets.isEmpty && state.mode != .panorama && state.mode != .ultraHD {
+                            ZoomSelector(state: state)
+                        }
+
+                        if state.capabilities.supportsMacroLens && state.position == .rear && !state.isRecording {
+                            HStack {
+                                Spacer()
+                                Button(action: { state.toggleMacroLens() }) {
+                                    Image(systemName: "camera.macro")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(state.lens == .macro ? CamTheme.accentYellow : CamTheme.textPrimary)
+                                        .frame(width: 34, height: 34)
+                                        .background(CamTheme.zoomCapsuleBg)
+                                        .clipShape(Circle())
+                                        .overlay(
+                                            Circle()
+                                                .stroke(
+                                                    state.lens == .macro ? CamTheme.accentYellow : CamTheme.zoomCapsuleStroke,
+                                                    lineWidth: 0.75
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Toggle Macro Lens")
+                            }
+                            .padding(.horizontal, 16)
+                        }
                     }
+                    .padding(.bottom, 12)
                 }
                 .padding(.top, 10)
             }
@@ -106,19 +163,104 @@ public struct CameraRootView: View {
     }
 
     private var bottomDock: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 2) {
             if state.mode.supportsProControls {
                 ProControlsBar(state: state)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            ModeCarousel(state: state)
+            ModeCarousel(state: state) {
+                withAnimation(CamTheme.quickAnimation) {
+                    showMoreModesPanel = true
+                }
+            }
 
             ShutterButton(state: state)
         }
-        .padding(.top, 6)
+        .padding(.top, 2)
         .padding(.bottom, 4)
         .background(CamTheme.canvasBlack)
+    }
+
+    // MARK: - More Modes Overlay (`more_mode_panel`)
+
+    private var moreModesOverlay: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(CamTheme.quickAnimation) {
+                        showMoreModesPanel = false
+                    }
+                }
+
+            VStack(spacing: 16) {
+                Capsule()
+                    .fill(Color.white.opacity(0.30))
+                    .frame(width: 32, height: 4)
+                    .padding(.top, 10)
+
+                Text("Camera Modes")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(CamTheme.textPrimary)
+
+                let cols = [
+                    GridItem(.flexible(), spacing: 12),
+                    GridItem(.flexible(), spacing: 12),
+                    GridItem(.flexible(), spacing: 12),
+                    GridItem(.flexible(), spacing: 12)
+                ]
+                LazyVGrid(columns: cols, spacing: 16) {
+                    ForEach(CameraMode.allCases) { item in
+                        let selected = (item == state.mode)
+                        Button(action: {
+                            state.selectMode(item)
+                            withAnimation(CamTheme.quickAnimation) {
+                                showMoreModesPanel = false
+                            }
+                        }) {
+                            VStack(spacing: 8) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(selected ? CamTheme.accentYellow.opacity(0.20) : CamTheme.operationPillBg)
+                                        .frame(width: 56, height: 56)
+                                    Image(systemName: iconForMode(item))
+                                        .font(.system(size: 20, weight: .medium))
+                                        .foregroundColor(selected ? CamTheme.accentYellow : CamTheme.textPrimary)
+                                }
+                                Text(item.rawValue)
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                    .foregroundColor(selected ? CamTheme.accentYellow : CamTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 28)
+            }
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(CamTheme.topMenuSurface)
+            )
+            .padding(.horizontal, 6)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func iconForMode(_ mode: CameraMode) -> String {
+        switch mode {
+        case .pro: return "slider.horizontal.3"
+        case .video: return "video.fill"
+        case .photo: return "camera.fill"
+        case .portrait: return "person.crop.rectangle"
+        case .night: return "moon.stars.fill"
+        case .ultraHD: return "sparkles.rectangle.stack"
+        case .panorama: return "pano.fill"
+        case .documents: return "doc.text.viewfinder"
+        }
     }
 
     // MARK: - Overlays
@@ -193,6 +335,12 @@ public struct CameraRootView: View {
                 guard !state.isRecording else { return }
                 let dx = value.translation.width
                 let dy = value.translation.height
+                if dy > 56 && abs(dy) > abs(dx) * 1.4 {
+                    withAnimation(CamTheme.quickAnimation) {
+                        state.isTopDrawerExpanded = true
+                    }
+                    return
+                }
                 guard abs(dx) > abs(dy) * 1.4, abs(dx) > 52 else { return }
                 state.stepMode(delta: dx < 0 ? 1 : -1)
             }
@@ -244,13 +392,13 @@ private struct FocusReticleView: View {
         let py = normalizedPoint.y * containerSize.height
 
         HStack(spacing: 8) {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
+            Circle()
                 .stroke(CamTheme.accentYellow, lineWidth: 1.5)
-                .frame(width: 68, height: 68)
+                .frame(width: 64, height: 64)
                 .overlay(
                     Circle()
                         .fill(CamTheme.accentYellow.opacity(0.85))
-                        .frame(width: 4, height: 4)
+                        .frame(width: 3.5, height: 3.5)
                 )
 
             VStack(spacing: 2) {

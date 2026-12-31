@@ -245,55 +245,31 @@ private struct MockViewfinderCanvas: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                LinearGradient(
-                    colors: model.position == .front
-                        ? [Color(red: 0.13, green: 0.15, blue: 0.21), Color(red: 0.06, green: 0.07, blue: 0.10)]
-                        : [Color(red: 0.10, green: 0.12, blue: 0.16), Color(red: 0.04, green: 0.05, blue: 0.07)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
+        ZStack {
+            LinearGradient(
+                colors: model.position == .front
+                    ? [Color(red: 0.13, green: 0.15, blue: 0.21), Color(red: 0.06, green: 0.07, blue: 0.10)]
+                    : [Color(red: 0.10, green: 0.12, blue: 0.16), Color(red: 0.04, green: 0.05, blue: 0.07)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
 
-                // Optical scale reference rings that scale smoothly with zoomFactor
-                let baseSize = min(geo.size.width, geo.size.height) * 0.42
-                ZStack {
-                    Circle()
-                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                        .frame(width: baseSize, height: baseSize)
-                    Circle()
-                        .stroke(CamTheme.accentYellow.opacity(0.18), style: StrokeStyle(lineWidth: 1, dash: [4, 6]))
-                        .frame(width: baseSize * 0.62, height: baseSize * 0.62)
-
-                    Rectangle()
-                        .fill(Color.white.opacity(0.16))
-                        .frame(width: 24, height: 1)
-                    Rectangle()
-                        .fill(Color.white.opacity(0.16))
-                        .frame(width: 1, height: 24)
-                }
-                .scaleEffect(min(model.zoomFactor, 4.0))
-                .animation(CamTheme.quickAnimation, value: model.zoomFactor)
-
-                // Live telemetry watermark badge (non-proprietary, clean bring-up diagnostics)
-                VStack(spacing: 4) {
-                    Text(model.position == .front ? "OV20B40 FRONT 20MP" : (model.lens == .macro ? "SC202V MACRO 2MP" : "S5KHM6 MAIN 108MP"))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(CamTheme.textSecondary)
-                    Text("MT6789 MOCK ISP • \(model.mode.rawValue.uppercased()) • \(String(format: "%.1fx", model.zoomFactor))")
-                        .font(.system(size: 10, weight: .regular, design: .monospaced))
-                        .foregroundColor(CamTheme.textMuted)
+            // Clean studio backdrop (no intrusive telemetry box blocking the viewfinder center)
+            VStack {
+                HStack {
+                    Text(model.position == .front ? "OV20B40 • MOCK" : (model.lens == .macro ? "SC202V • MOCK" : "S5KHM6 • MOCK"))
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.28))
+                    Spacer()
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(CamTheme.capsuleDark)
-                .cornerRadius(8)
-                .offset(y: geo.size.height * 0.19)
-
-                tintOverlay
+                .padding(.top, 10)
+                Spacer()
             }
-            .brightness(evBrightness)
-            .clipped()
+
+            tintOverlay
         }
+        .brightness(evBrightness)
+        .clipped()
     }
 }

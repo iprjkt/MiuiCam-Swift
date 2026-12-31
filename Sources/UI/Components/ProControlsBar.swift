@@ -1,6 +1,10 @@
 import SwiftUI
 
-/// Pro Mode manual parameter strip (`WB`, `F`, `S`, `ISO`, `EV`) + interactive horizontal dial slider.
+/// Authentic HyperOS 2 frameless Pro Mode strip (`f7k.xml` + `f7r.xml`):
+/// - Optional left `34x34pt` Reset circle when any manual override is active.
+/// - Frameless horizontal columns (`WB`, `F`, `S`, `ISO`, `EV`):
+///   `13pt` value (`#FFFFFF` manual / `#7AFFFFFF` auto with `A` prefix) above `11pt` key label.
+/// - Inline HyperOS tick ruler tray when a parameter is selected.
 public struct ProControlsBar: View {
     @ObservedObject var state: CameraState
 
@@ -8,14 +12,34 @@ public struct ProControlsBar: View {
         self.state = state
     }
 
+    private var hasAnyManualOverride: Bool {
+        ProControlField.allCases.contains { $0.isManual(for: state.proParams) }
+    }
+
     public var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 6) {
             if let field = state.selectedProControl {
                 parameterDialTray(for: field)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                if hasAnyManualOverride {
+                    Button(action: resetAllPro) {
+                        ZStack {
+                            Circle()
+                                .fill(CamTheme.operationPillBg)
+                                .frame(width: 34, height: 34)
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(CamTheme.textPrimary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 6)
+                    .accessibilityLabel("Reset all Pro parameters")
+                }
+
                 ForEach(ProControlField.allCases) { field in
                     let isSelected = (state.selectedProControl == field)
                     let isManual = field.isManual(for: state.proParams)
@@ -24,34 +48,53 @@ public struct ProControlsBar: View {
                             state.selectedProControl = isSelected ? nil : field
                         }
                     }) {
-                        VStack(spacing: 2) {
+                        VStack(spacing: 3) {
+                            HStack(spacing: 1) {
+                                if !isManual && field != .exposureBias {
+                                    Text("A")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundColor(isSelected ? CamTheme.accentYellow : CamTheme.textMuted)
+                                        .baselineOffset(3)
+                                }
+                                Text(field.formattedValue(for: state.proParams))
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(
+                                        isSelected
+                                            ? CamTheme.accentYellow
+                                            : (isManual ? CamTheme.textPrimary : CamTheme.textMuted)
+                                    )
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+
                             Text(field.title)
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundColor(isSelected ? CamTheme.accentYellow : CamTheme.textMuted)
-                            Text(field.formattedValue(for: state.proParams))
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .foregroundColor(isSelected || isManual ? CamTheme.accentYellow : CamTheme.textPrimary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                                .font(.system(size: 11, weight: isSelected || isManual ? .semibold : .regular))
+                                .foregroundColor(isSelected || isManual ? CamTheme.accentYellow : CamTheme.textMuted)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
-                        .background(isSelected ? CamTheme.pillHighlight : CamTheme.capsuleDark)
-                        .cornerRadius(8)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(isSelected ? CamTheme.accentYellow : CamTheme.hairline, lineWidth: 0.8)
-                        )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
         }
-        .padding(.bottom, 4)
+        .padding(.bottom, 2)
     }
 
-    // MARK: - Inline Ruler / Slider Tray
+    private func resetAllPro() {
+        state.updateProParameters { p in
+            p.whiteBalanceKelvin = nil
+            p.focusPosition = nil
+            p.shutterSeconds = nil
+            p.iso = nil
+            p.exposureBiasEV = 0.0
+        }
+        state.showTransientBanner("Pro Reset to Auto")
+    }
+
+    // MARK: - Inline HyperOS Ruler Tray
 
     private func parameterDialTray(for field: ProControlField) -> some View {
         VStack(spacing: 6) {
@@ -62,16 +105,15 @@ public struct ProControlsBar: View {
                         .foregroundColor(field.isManual(for: state.proParams) ? CamTheme.textPrimary : CamTheme.accentYellow)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .background(CamTheme.capsuleDark)
+                        .background(CamTheme.operationPillBg)
                         .clipShape(Capsule())
-                        .overlay(Capsule().stroke(CamTheme.hairline, lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
 
                 Text("\(field.title)  \(field.formattedValue(for: state.proParams))")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(CamTheme.accentYellow)
 
                 Spacer()
@@ -81,8 +123,8 @@ public struct ProControlsBar: View {
                         state.selectedProControl = nil
                     }
                 }) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(CamTheme.textSecondary)
                         .frame(width: 28, height: 24)
                 }
@@ -117,7 +159,7 @@ public struct ProControlsBar: View {
                     state.updateProParameters { $0.whiteBalanceKelvin = stops[i] }
                 }
             )
-            ProRulerSlider(value: idxBinding, range: 0...Double(stops.count - 1), step: 1, ticks: 21)
+            ProRulerSlider(value: idxBinding, range: 0...Double(stops.count - 1), step: 1, ticks: 25)
 
         case .focus:
             let focusBinding = Binding<Double>(
@@ -126,7 +168,7 @@ public struct ProControlsBar: View {
                     state.updateProParameters { $0.focusPosition = newVal }
                 }
             )
-            ProRulerSlider(value: focusBinding, range: 0.0...1.0, step: 0.02, ticks: 21)
+            ProRulerSlider(value: focusBinding, range: 0.0...1.0, step: 0.02, ticks: 25)
 
         case .shutter:
             let stops = ProCameraParameters.shutterStops
@@ -171,7 +213,7 @@ public struct ProControlsBar: View {
     }
 }
 
-/// GPU-lightweight MIUI-style horizontal tick ruler with yellow indicator needle.
+/// GPU-lightweight HyperOS-style horizontal tick ruler.
 private struct ProRulerSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -184,8 +226,8 @@ private struct ProRulerSlider: View {
                 ForEach(0..<max(ticks, 5), id: \.self) { i in
                     let isMajor = (i % 4 == 0)
                     Rectangle()
-                        .fill(isMajor ? CamTheme.textSecondary : CamTheme.textMuted)
-                        .frame(width: 1, height: isMajor ? 10 : 5)
+                        .fill(isMajor ? CamTheme.textPrimary.opacity(0.65) : CamTheme.textMuted.opacity(0.55))
+                        .frame(width: isMajor ? 1.2 : 0.8, height: isMajor ? 11 : 5)
                     if i < ticks - 1 {
                         Spacer(minLength: 0)
                     }
