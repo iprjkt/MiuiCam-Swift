@@ -1,0 +1,47 @@
+# Proprietary Xiaomi/MediaTek dumps, APKs, firmware & extracted assets (NEVER commit)
+MiuiCamera.apk
+*.apk
+*.dex
+*.so
+*.smali
+*.jar
+*.zip
+*.mtz
+*.bin
+*.fw
+*.img
+*.raw
+*.raw10
+*.dng
+dump/
+dumps/
+extracted/
+decompiled/
+miui-dump/
+vendor-dump/
+out/
+
+# Build outputs, Xcode, SwiftPM & iOS packaging artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.ipa
+*.app/
+*.o
+*.a
+*.dylib
+*.dSYM/
+obj/
+build/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Local agent / private context
+.sober/
+.agents/
