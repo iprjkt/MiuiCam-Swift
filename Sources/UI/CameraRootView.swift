@@ -35,9 +35,6 @@ public struct CameraRootView: View {
 
                     bottomControls
                         .zIndex(10)
-
-                    navigationBarIndicator
-                        .zIndex(10)
                 }
 
                 // Floating Quick Settings Card (`code.json` overlays.quickSettings)
@@ -135,50 +132,25 @@ public struct CameraRootView: View {
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
 
-                    if state.zoomExpanded && !state.isRecording {
-                        // Expanded Semi-Circle Zoom Arc Dial (`code.json` whenZoomExpanded)
-                        ZoomArcDial(state: state)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
-                            .padding(.bottom, 4)
-                    } else if state.activeOverlay == .none && !state.isRecording {
-                        // Collapsed Viewfinder Overlay Row (`code.json` whenZoomCollapsed)
+                    // Collapsed & Expanded Zoom Controls kept mounted in one ZStack so
+                    // long-press + drag never loses gesture tracking on expand
+                    if !state.isRecording {
                         ZStack(alignment: .bottom) {
-                            // Bottom-center: Zoom Preset Pill
-                            if !state.activeZoomPresets.isEmpty && state.mode != .panorama && state.mode != .ultraHD {
-                                ZoomSelector(state: state)
-                            }
-
-                            HStack(alignment: .bottom) {
-                                // Bottom-left: Exposure (`±`) circle button
-                                Button(action: {
-                                    state.hapticLight()
-                                    withAnimation(DesignTokens.Motion.controlToggle) {
-                                        state.showExposureSlider.toggle()
+                            if state.activeOverlay == .none {
+                                ZStack(alignment: .bottom) {
+                                    // Bottom-center: Zoom Preset Pill
+                                    if !state.activeZoomPresets.isEmpty && state.mode != .panorama && state.mode != .ultraHD {
+                                        ZoomSelector(state: state)
                                     }
-                                }) {
-                                    ZStack {
-                                        Circle()
-                                            .fill(DesignTokens.Colors.surfaceFloating)
-                                            .frame(
-                                                width: DesignTokens.ZoomPill.sideActionDiameter,
-                                                height: DesignTokens.ZoomPill.sideActionDiameter
-                                            )
-                                        ExposurePlusMinusGlyph(
-                                            color: (state.showExposureSlider || abs(state.proParams.exposureBiasEV) >= 0.05)
-                                                ? DesignTokens.Colors.accentActive
-                                                : DesignTokens.Colors.textPrimary
-                                        )
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Exposure compensation")
 
-                                Spacer()
-
-                                // Bottom-right vertical stack: `lensScanButton` + `filterBeautyButton`
-                                VStack(spacing: 12) {
-                                    if state.capabilities.supportsMacroLens && state.position == .rear {
-                                        Button(action: { state.toggleMacroLens() }) {
+                                    HStack(alignment: .bottom) {
+                                        // Bottom-left: Exposure (`±`) circle button
+                                        Button(action: {
+                                            state.hapticLight()
+                                            withAnimation(DesignTokens.Motion.controlToggle) {
+                                                state.showExposureSlider.toggle()
+                                            }
+                                        }) {
                                             ZStack {
                                                 Circle()
                                                     .fill(DesignTokens.Colors.surfaceFloating)
@@ -186,43 +158,75 @@ public struct CameraRootView: View {
                                                         width: DesignTokens.ZoomPill.sideActionDiameter,
                                                         height: DesignTokens.ZoomPill.sideActionDiameter
                                                     )
-                                                LensDomeGlyph(
-                                                    color: state.lens == .macro
+                                                ExposurePlusMinusGlyph(
+                                                    color: (state.showExposureSlider || abs(state.proParams.exposureBiasEV) >= 0.05)
                                                         ? DesignTokens.Colors.accentActive
                                                         : DesignTokens.Colors.textPrimary
                                                 )
                                             }
                                         }
                                         .buttonStyle(.plain)
-                                        .accessibilityLabel("Toggle Macro Lens")
-                                    }
+                                        .accessibilityLabel("Exposure compensation")
 
-                                    Button(action: {
-                                        state.hapticLight()
-                                        state.showTransientBanner("Look: Natural")
-                                    }) {
-                                        ZStack {
-                                            Circle()
-                                                .fill(DesignTokens.Colors.surfaceFloating)
-                                                .frame(
-                                                    width: DesignTokens.ZoomPill.sideActionDiameter,
-                                                    height: DesignTokens.ZoomPill.sideActionDiameter
-                                                )
-                                            CamVectorIcon(
-                                                DesignTokens.Icons.filter,
-                                                size: 22,
-                                                color: DesignTokens.Colors.textPrimary
-                                            )
+                                        Spacer()
+
+                                        // Bottom-right vertical stack: `lensScanButton` + `filterBeautyButton`
+                                        VStack(spacing: 12) {
+                                            if state.capabilities.supportsMacroLens && state.position == .rear {
+                                                Button(action: { state.toggleMacroLens() }) {
+                                                    ZStack {
+                                                        Circle()
+                                                            .fill(DesignTokens.Colors.surfaceFloating)
+                                                            .frame(
+                                                                width: DesignTokens.ZoomPill.sideActionDiameter,
+                                                                height: DesignTokens.ZoomPill.sideActionDiameter
+                                                            )
+                                                        LensDomeGlyph(
+                                                            color: state.lens == .macro
+                                                                ? DesignTokens.Colors.accentActive
+                                                                : DesignTokens.Colors.textPrimary
+                                                        )
+                                                    }
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("Toggle Macro Lens")
+                                            }
+
+                                            Button(action: {
+                                                state.hapticLight()
+                                                state.showTransientBanner("Look: Natural")
+                                            }) {
+                                                ZStack {
+                                                    Circle()
+                                                        .fill(DesignTokens.Colors.surfaceFloating)
+                                                        .frame(
+                                                            width: DesignTokens.ZoomPill.sideActionDiameter,
+                                                            height: DesignTokens.ZoomPill.sideActionDiameter
+                                                        )
+                                                    CamVectorIcon(
+                                                        DesignTokens.Icons.filter,
+                                                        size: 22,
+                                                        color: DesignTokens.Colors.textPrimary
+                                                    )
+                                                }
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Filters and beauty")
                                         }
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("Filters and beauty")
+                                    .padding(.horizontal, DesignTokens.TopBar.horizontalPadding)
                                 }
+                                .padding(.bottom, 14)
+                                .opacity(state.zoomExpanded ? 0.0 : 1.0)
+                                .allowsHitTesting(!state.zoomExpanded)
                             }
-                            .padding(.horizontal, DesignTokens.TopBar.horizontalPadding)
+
+                            if state.zoomExpanded {
+                                ZoomArcDial(state: state)
+                                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                    .padding(.bottom, 4)
+                            }
                         }
-                        .padding(.bottom, 14)
-                        .transition(.opacity)
                     }
                 }
                 .padding(.top, 10)
@@ -284,21 +288,8 @@ public struct CameraRootView: View {
 
             ShutterButton(state: state)
         }
-        .padding(.top, 16)
-        .padding(.bottom, DesignTokens.BottomDock.bottomSafeMargin)
-        .background(DesignTokens.Colors.canvasBlack)
-    }
-
-    private var navigationBarIndicator: some View {
-        HStack {
-            Spacer()
-            Capsule()
-                .fill(DesignTokens.Colors.gestureIndicator.opacity(0.65))
-                .frame(width: 112, height: 4)
-            Spacer()
-        }
-        .padding(.top, 4)
-        .padding(.bottom, 4)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
         .background(DesignTokens.Colors.canvasBlack)
     }
 

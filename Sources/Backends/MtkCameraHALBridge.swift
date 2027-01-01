@@ -154,7 +154,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     }
 
     public func setZoom(_ factor: CGFloat) {
-        lastZoom = max(1.0, factor)
+        lastZoom = max(1.0, min(20.0, factor))
         surfaceModel.zoomScale = lastZoom
     }
 
@@ -573,23 +573,25 @@ private final class StreamWorkerState: @unchecked Sendable {
     }
 }
 
-// MARK: - Coarse-to-Fine Contrast-Detection Autofocus (CDAF) for S5KHM6 VCM (GT9764 / PD9302A)
+// MARK: - Silent Soft-Ramped Coarse-to-Fine CDAF for S5KHM6 VCM (GT9764 / PD9302A)
 
 private final class ContrastAFController {
     private enum Phase {
         case idle
         case coarse(index: Int, settle: Int, bestDac: Int32, bestScore: Double)
         case fine(targets: [Int32], index: Int, settle: Int, bestDac: Int32, bestScore: Double)
-        case locked(dac: Int32, refScore: Double, refLuma: Double, driftCount: Int, cooldown: Int)
+        case locked(dac: Int32, refScore: Double, refLuma: Double, prevLuma: Double, driftCount: Int, cooldown: Int)
         case manual(dac: Int32)
     }
 
-    // Coarse DAC sweep from infinity (~140) to macro (~840)
-    private static let coarseSteps: [Int32] = [140, 240, 340, 450, 560, 690, 840]
-    private static let settleFrames = 2
+    // Smooth, tight DAC sweep from far (~200) to close (~680) without banging mechanical end-stops
+    private static let coarseSteps: [Int32] = [200, 270, 340, 410, 490, 580, 680]
+    private static let settleFrames = 3
+    private static let maxSilentStep: Int32 = 65
 
     private var phase: Phase = .idle
     private var currentDac: Int32 = 380
+    private var desiredDac: Int32 = 380
 
     var isSweeping: Bool {
         switch phase {
@@ -602,7 +604,7 @@ private final class ContrastAFController {
         switch phase {
         case .idle: return "AF:\(currentDac)"
         case .coarse, .fine: return "AF*\(currentDac)"
-        case .locked(let dac, _, _, _, _): return "AF:\(dac)"
+        case .locked(let dac, _, _, _, _, _): return "AF:\(dac)"
         case .manual(let dac): return "MF:\(dac)"
         }
     }
@@ -610,38 +612,58 @@ private final class ContrastAFController {
     func reset() {
         phase = .idle
         currentDac = 380
+        desiredDac = 380
     }
 
     func setManual(dac: Int32) {
-        currentDac = max(0, min(1023, dac))
-        phase = .manual(dac: currentDac)
+        let clamped = max(80, min(920, dac))
+        currentDac = clamped
+        desiredDac = clamped
+        phase = .manual(dac: clamped)
     }
 
     func triggerSweep() {
+        // Start from whichever end of the sweep is closer to currentDac to minimize VCM travel noise
         let first = Self.coarseSteps[0]
-        currentDac = first
-        phase = .coarse(index: 0, settle: -1, bestDac: first, bestScore: -1.0)
+        desiredDac = first
+        phase = .coarse(index: 0, settle: -1, bestDac: currentDac, bestScore: -1.0)
+    }
+
+    /// Soft-ramps VCM by at most `maxSilentStep` DAC per frame so the voice coil glides silently.
+    private func rampStepIfNeeded() -> Int32? {
+        let diff = desiredDac - currentDac
+        if diff == 0 {
+            return nil
+        }
+        if abs(diff) <= Self.maxSilentStep {
+            currentDac = desiredDac
+        } else {
+            currentDac += (diff > 0) ? Self.maxSilentStep : -Self.maxSilentStep
+        }
+        return currentDac
     }
 
     /// Advances the CDAF state machine on each received frame and returns a new DAC to write if changed.
     func step(sharpness: Double, roiLuma: Double) -> Int32? {
+        // Finish any soft-ramp glide before measuring sharpness
+        if let stepped = rampStepIfNeeded() {
+            return stepped
+        }
+
         switch phase {
         case .idle, .manual:
             return nil
 
         case .coarse(let idx, let settle, var bestDac, var bestScore):
-            // First frame of this step: emit the DAC command
             if settle < 0 {
-                let target = Self.coarseSteps[idx]
-                currentDac = target
+                desiredDac = Self.coarseSteps[idx]
                 phase = .coarse(index: idx, settle: 0, bestDac: bestDac, bestScore: bestScore)
-                return target
+                return rampStepIfNeeded()
             }
             if settle < Self.settleFrames - 1 {
                 phase = .coarse(index: idx, settle: settle + 1, bestDac: bestDac, bestScore: bestScore)
                 return nil
             }
-            // Measure settled frame
             let cur = Self.coarseSteps[idx]
             if sharpness > bestScore {
                 bestScore = sharpness
@@ -649,24 +671,22 @@ private final class ContrastAFController {
             }
             let nextIdx = idx + 1
             if nextIdx < Self.coarseSteps.count {
-                let nextDac = Self.coarseSteps[nextIdx]
-                currentDac = nextDac
+                desiredDac = Self.coarseSteps[nextIdx]
                 phase = .coarse(index: nextIdx, settle: 0, bestDac: bestDac, bestScore: bestScore)
-                return nextDac
+                return rampStepIfNeeded()
             }
-            // Transition to fine refinement around bestCoarse
-            let offsets: [Int32] = [-70, -35, 0, 35, 70]
+            // Refine gently around bestCoarse in ±20 DAC increments
+            let offsets: [Int32] = [-40, -20, 0, 20, 40]
             var fineTargets: [Int32] = []
             for off in offsets {
-                let cand = max(80, min(960, bestDac + off))
+                let cand = max(140, min(780, bestDac + off))
                 if !fineTargets.contains(cand) {
                     fineTargets.append(cand)
                 }
             }
-            let startFine = fineTargets[0]
-            currentDac = startFine
+            desiredDac = fineTargets[0]
             phase = .fine(targets: fineTargets, index: 0, settle: 0, bestDac: bestDac, bestScore: bestScore)
-            return startFine
+            return rampStepIfNeeded()
 
         case .fine(let targets, let idx, let settle, var bestDac, var bestScore):
             if settle < Self.settleFrames - 1 {
@@ -680,34 +700,42 @@ private final class ContrastAFController {
             }
             let nextIdx = idx + 1
             if nextIdx < targets.count {
-                let nextDac = targets[nextIdx]
-                currentDac = nextDac
+                desiredDac = targets[nextIdx]
                 phase = .fine(targets: targets, index: nextIdx, settle: 0, bestDac: bestDac, bestScore: bestScore)
-                return nextDac
+                return rampStepIfNeeded()
             }
-            // Lock at peak sharpness DAC
-            currentDac = bestDac
-            phase = .locked(dac: bestDac, refScore: max(bestScore, 1e-6), refLuma: roiLuma, driftCount: 0, cooldown: 40)
-            return bestDac
+            // Smoothly glide to peak sharpness DAC and stay stably locked
+            desiredDac = bestDac
+            phase = .locked(
+                dac: bestDac,
+                refScore: max(bestScore, 1e-6),
+                refLuma: roiLuma,
+                prevLuma: roiLuma,
+                driftCount: 0,
+                cooldown: 120
+            )
+            return rampStepIfNeeded()
 
-        case .locked(let dac, let refScore, let refLuma, let driftCount, let cooldown):
+        case .locked(let dac, let refScore, let refLuma, let prevLuma, let driftCount, let cooldown):
             if cooldown > 0 {
-                phase = .locked(dac: dac, refScore: refScore, refLuma: refLuma, driftCount: 0, cooldown: cooldown - 1)
+                phase = .locked(dac: dac, refScore: refScore, refLuma: refLuma, prevLuma: roiLuma, driftCount: 0, cooldown: cooldown - 1)
                 return nil
             }
-            let sharpDropped = sharpness < refScore * 0.60
-            let lumaShifted = abs(roiLuma - refLuma) > max(24.0, refLuma * 0.35)
-            if sharpDropped || lumaShifted {
+            // Only consider refocussing if camera is steady AND focus/scene drastically changed
+            let isSteady = abs(roiLuma - prevLuma) < 8.0
+            let majorBlur = sharpness < refScore * 0.45
+            let majorSceneShift = abs(roiLuma - refLuma) > max(45.0, refLuma * 0.50)
+            if isSteady && (majorBlur || majorSceneShift) {
                 let nextDrift = driftCount + 1
-                if nextDrift >= 5 {
+                if nextDrift >= 18 {
                     let first = Self.coarseSteps[0]
-                    currentDac = first
-                    phase = .coarse(index: 0, settle: 0, bestDac: first, bestScore: -1.0)
-                    return first
+                    desiredDac = first
+                    phase = .coarse(index: 0, settle: 0, bestDac: dac, bestScore: -1.0)
+                    return rampStepIfNeeded()
                 }
-                phase = .locked(dac: dac, refScore: refScore, refLuma: refLuma, driftCount: nextDrift, cooldown: 0)
+                phase = .locked(dac: dac, refScore: refScore, refLuma: refLuma, prevLuma: roiLuma, driftCount: nextDrift, cooldown: 0)
             } else {
-                phase = .locked(dac: dac, refScore: refScore, refLuma: refLuma, driftCount: 0, cooldown: 0)
+                phase = .locked(dac: dac, refScore: refScore, refLuma: refLuma, prevLuma: roiLuma, driftCount: 0, cooldown: 0)
             }
             return nil
         }
@@ -764,6 +792,7 @@ private final class FastBayerISP {
     // 10-bit (0..1023) -> 8-bit sRGB OETF + black-point haze removal + filmic contrast S-curve LUT
     private let gammaLUT: [UInt8]
     private var prevRowG: [Int] = []
+    private var prev2RowG: [Int] = []
     private var emaRGain: Double = 1.65
     private var emaBGain: Double = 1.85
     private var emaDigitalGain: Double = 1.0
@@ -857,6 +886,9 @@ private final class FastBayerISP {
         if prevRowG.count < hw {
             prevRowG = [Int](repeating: 0, count: hw)
         }
+        if prev2RowG.count < hw {
+            prev2RowG = [Int](repeating: 0, count: hw)
+        }
 
         // Focus ROI bounds in portrait coordinates (32% x 32% window centered on focusROI)
         let fx = Double(min(max(focusROI.x, 0.12), 0.88))
@@ -901,112 +933,111 @@ private final class FastBayerISP {
             rgbaOut.withUnsafeMutableBufferPointer { dstBuf in
                 gammaLUT.withUnsafeBufferPointer { lut in
                     prevRowG.withUnsafeMutableBufferPointer { prevRow in
-                        guard let src = srcBuf.baseAddress,
-                              let dst = dstBuf.baseAddress,
-                              let gLut = lut.baseAddress,
-                              let pRow = prevRow.baseAddress else { return }
+                        prev2RowG.withUnsafeMutableBufferPointer { prev2Row in
+                            guard let src = srcBuf.baseAddress,
+                                  let dst = dstBuf.baseAddress,
+                                  let gLut = lut.baseAddress,
+                                  let pRow = prevRow.baseAddress,
+                                  let p2Row = prev2Row.baseAddress else { return }
 
-                        for hy in 0..<hh {
-                            let row0 = src.advanced(by: headerBytes + (hy * 2) * stride)
-                            let row1 = src.advanced(by: headerBytes + (hy * 2 + 1) * stride)
-                            // Portrait destination column for landscape row hy
-                            // Rear 90° CW: (lx, ly) -> (dx = hh - 1 - ly, dy = lx)
-                            // Front 270° + mirror: (lx, ly) -> (dx = hh - 1 - ly, dy = hw - 1 - lx)
-                            let dx = hh - 1 - hy
-                            let inRoiX = (dx >= roiDxMin && dx <= roiDxMax)
-                            var prevColG = 0
+                            for hy in 0..<hh {
+                                let row0 = src.advanced(by: headerBytes + (hy * 2) * stride)
+                                let row1 = src.advanced(by: headerBytes + (hy * 2 + 1) * stride)
+                                let dx = hh - 1 - hy
+                                let inRoiX = (dx >= roiDxMin && dx <= roiDxMax)
+                                var prevColG = 0
+                                var prev2ColG = 0
 
-                            for gx in 0..<groupsPerRow {
-                                let off = gx * 5
-                                let a0 = Int(row0[off]), a1 = Int(row0[off + 1]), a2 = Int(row0[off + 2]),
-                                    a3 = Int(row0[off + 3]), a4 = Int(row0[off + 4])
-                                let c0 = Int(row1[off]), c1 = Int(row1[off + 1]), c2 = Int(row1[off + 2]),
-                                    c3 = Int(row1[off + 3]), c4 = Int(row1[off + 4])
+                                for gx in 0..<groupsPerRow {
+                                    let off = gx * 5
+                                    let a0 = Int(row0[off]), a1 = Int(row0[off + 1]), a2 = Int(row0[off + 2]),
+                                        a3 = Int(row0[off + 3]), a4 = Int(row0[off + 4])
+                                    let c0 = Int(row1[off]), c1 = Int(row1[off + 1]), c2 = Int(row1[off + 2]),
+                                        c3 = Int(row1[off + 3]), c4 = Int(row1[off + 4])
 
-                                // Unpack 4 pixels on even row (r0) and 4 pixels on odd row (r1) — MTK-LSB-10
-                                let r0p0 = a0 | ((a1 & 0x03) << 8)
-                                let r0p1 = (a1 >> 2) | ((a2 & 0x0f) << 6)
-                                let r0p2 = (a2 >> 4) | ((a3 & 0x3f) << 4)
-                                let r0p3 = (a3 >> 6) | (a4 << 2)
+                                    let r0p0 = a0 | ((a1 & 0x03) << 8)
+                                    let r0p1 = (a1 >> 2) | ((a2 & 0x0f) << 6)
+                                    let r0p2 = (a2 >> 4) | ((a3 & 0x3f) << 4)
+                                    let r0p3 = (a3 >> 6) | (a4 << 2)
 
-                                let r1p0 = c0 | ((c1 & 0x03) << 8)
-                                let r1p1 = (c1 >> 2) | ((c2 & 0x0f) << 6)
-                                let r1p2 = (c2 >> 4) | ((c3 & 0x3f) << 4)
-                                let r1p3 = (c3 >> 6) | (c4 << 2)
+                                    let r1p0 = c0 | ((c1 & 0x03) << 8)
+                                    let r1p1 = (c1 >> 2) | ((c2 & 0x0f) << 6)
+                                    let r1p2 = (c2 >> 4) | ((c3 & 0x3f) << 4)
+                                    let r1p3 = (c3 >> 6) | (c4 << 2)
 
-                                let pairs: ((Int, Int, Int, Int), (Int, Int, Int, Int)) = (
-                                    (r0p0, r0p1, r1p0, r1p1),
-                                    (r0p2, r0p3, r1p2, r1p3)
-                                )
+                                    let pairs: ((Int, Int, Int, Int), (Int, Int, Int, Int)) = (
+                                        (r0p0, r0p1, r1p0, r1p1),
+                                        (r0p2, r0p3, r1p2, r1p3)
+                                    )
 
-                                for sub in 0..<2 {
-                                    let q = (sub == 0) ? pairs.0 : pairs.1
-                                    let q00 = max(0, q.0 - blc)
-                                    let q01 = max(0, q.1 - blc)
-                                    let q10 = max(0, q.2 - blc)
-                                    let q11 = max(0, q.3 - blc)
+                                    for sub in 0..<2 {
+                                        let q = (sub == 0) ? pairs.0 : pairs.1
+                                        let q00 = max(0, q.0 - blc)
+                                        let q01 = max(0, q.1 - blc)
+                                        let q10 = max(0, q.2 - blc)
+                                        let q11 = max(0, q.3 - blc)
 
-                                    let rRaw: Int
-                                    let gRaw: Int
-                                    let bRaw: Int
-                                    switch bayer {
-                                    case 0: // RGGB
-                                        rRaw = q00; gRaw = (q01 + q10) >> 1; bRaw = q11
-                                    case 1: // GRBG
-                                        rRaw = q01; gRaw = (q00 + q11) >> 1; bRaw = q10
-                                    case 2: // GBRG (S5KHM6)
-                                        rRaw = q10; gRaw = (q00 + q11) >> 1; bRaw = q01
-                                    default: // 3 = BGGR (OV20B40, SC202V)
-                                        rRaw = q11; gRaw = (q01 + q10) >> 1; bRaw = q00
-                                    }
-
-                                    let lx = (gx << 1) + sub
-                                    let dy = isFront ? (hw - 1 - lx) : lx
-
-                                    // Filtered AWB & AE metering (1/64 subsample)
-                                    if (hy & 7) == 0 && (gx & 7) == 0 && sub == 0 {
-                                        lumaSum += Int64(gRaw)
-                                        lumaCnt += 1
-                                        if gRaw >= 18 && gRaw <= 840 && rRaw >= 10 && rRaw <= 840 && bRaw >= 10 && bRaw <= 840 {
-                                            sumR += Int64(rRaw)
-                                            sumG += Int64(gRaw)
-                                            sumB += Int64(bRaw)
-                                            awbCnt += 1
+                                        let rRaw: Int
+                                        let gRaw: Int
+                                        let bRaw: Int
+                                        switch bayer {
+                                        case 0: // RGGB
+                                            rRaw = q00; gRaw = (q01 + q10) >> 1; bRaw = q11
+                                        case 1: // GRBG
+                                            rRaw = q01; gRaw = (q00 + q11) >> 1; bRaw = q10
+                                        case 2: // GBRG (S5KHM6)
+                                            rRaw = q10; gRaw = (q00 + q11) >> 1; bRaw = q01
+                                        default: // 3 = BGGR (OV20B40, SC202V)
+                                            rRaw = q11; gRaw = (q01 + q10) >> 1; bRaw = q00
                                         }
+
+                                        let lx = (gx << 1) + sub
+                                        let dy = isFront ? (hw - 1 - lx) : lx
+
+                                        // Filtered AWB & AE metering (1/64 subsample)
+                                        if (hy & 7) == 0 && (gx & 7) == 0 && sub == 0 {
+                                            lumaSum += Int64(gRaw)
+                                            lumaCnt += 1
+                                            if gRaw >= 18 && gRaw <= 840 && rRaw >= 10 && rRaw <= 840 && bRaw >= 10 && bRaw <= 840 {
+                                                sumR += Int64(rRaw)
+                                                sumG += Int64(gRaw)
+                                                sumB += Int64(bRaw)
+                                                awbCnt += 1
+                                            }
+                                        }
+
+                                        // 2-pixel Brenner gradient sharpness inside focus ROI (noise-immune optical peak)
+                                        if inRoiX && dy >= roiDyMin && dy <= roiDyMax && hy >= 2 && lx >= 2 {
+                                            let dgX = abs(gRaw - prev2ColG)
+                                            let dgY = abs(gRaw - p2Row[lx])
+                                            if dgX > 6 { gradSqSum += Int64(dgX * dgX) }
+                                            if dgY > 6 { gradSqSum += Int64(dgY * dgY) }
+                                            roiGSum += Int64(gRaw)
+                                            roiCnt += 1
+                                        }
+                                        p2Row[lx] = pRow[lx]
+                                        pRow[lx] = gRaw
+                                        prev2ColG = prevColG
+                                        prevColG = gRaw
+
+                                        let rWb = (rRaw * rMul) >> 8
+                                        let gWb = (gRaw * gMul) >> 8
+                                        let bWb = (bRaw * bMul) >> 8
+
+                                        var rCcm = (416 * rWb - 124 * gWb - 36 * bWb) >> 8
+                                        var gCcm = (-52 * rWb + 368 * gWb - 60 * bWb) >> 8
+                                        var bCcm = (-18 * rWb - 134 * gWb + 408 * bWb) >> 8
+
+                                        if rCcm < 0 { rCcm = 0 } else if rCcm > 1023 { rCcm = 1023 }
+                                        if gCcm < 0 { gCcm = 0 } else if gCcm > 1023 { gCcm = 1023 }
+                                        if bCcm < 0 { bCcm = 0 } else if bCcm > 1023 { bCcm = 1023 }
+
+                                        let dstOff = (dy * outW + dx) * 4
+                                        dst[dstOff]     = gLut[rCcm]
+                                        dst[dstOff + 1] = gLut[gCcm]
+                                        dst[dstOff + 2] = gLut[bCcm]
+                                        dst[dstOff + 3] = 255
                                     }
-
-                                    // Single-pass Tenengrad sharpness metric inside focus ROI
-                                    if inRoiX && dy >= roiDyMin && dy <= roiDyMax && hy > 0 && lx > 0 {
-                                        let dgX = abs(gRaw - prevColG)
-                                        let dgY = abs(gRaw - pRow[lx])
-                                        if dgX > 3 { gradSqSum += Int64(dgX * dgX) }
-                                        if dgY > 3 { gradSqSum += Int64(dgY * dgY) }
-                                        roiGSum += Int64(gRaw)
-                                        roiCnt += 1
-                                    }
-                                    pRow[lx] = gRaw
-                                    prevColG = gRaw
-
-                                    // 1. White balance + EV + digital gain (pre-CCM linear 10-bit)
-                                    let rWb = (rRaw * rMul) >> 8
-                                    let gWb = (gRaw * gMul) >> 8
-                                    let bWb = (bRaw * bMul) >> 8
-
-                                    // 2. Calibrated 3x3 Sensor-to-sRGB Color Correction Matrix (Q8, row sum = 256)
-                                    // Removes sensor spectral cross-talk (greenish/muddy cast) while keeping neutral gray exact.
-                                    var rCcm = (416 * rWb - 124 * gWb - 36 * bWb) >> 8
-                                    var gCcm = (-52 * rWb + 368 * gWb - 60 * bWb) >> 8
-                                    var bCcm = (-18 * rWb - 134 * gWb + 408 * bWb) >> 8
-
-                                    if rCcm < 0 { rCcm = 0 } else if rCcm > 1023 { rCcm = 1023 }
-                                    if gCcm < 0 { gCcm = 0 } else if gCcm > 1023 { gCcm = 1023 }
-                                    if bCcm < 0 { bCcm = 0 } else if bCcm > 1023 { bCcm = 1023 }
-
-                                    let dstOff = (dy * outW + dx) * 4
-                                    dst[dstOff]     = gLut[rCcm]
-                                    dst[dstOff + 1] = gLut[gCcm]
-                                    dst[dstOff + 2] = gLut[bCcm]
-                                    dst[dstOff + 3] = 255
                                 }
                             }
                         }
@@ -1057,14 +1088,30 @@ private final class FastBayerISP {
 private struct MtkHALPreviewView: View {
     @ObservedObject var model: MtkPreviewSurfaceModel
 
+    private func croppedFrame(_ cg: CGImage, zoom: CGFloat) -> CGImage {
+        let z = max(1.0, min(20.0, zoom))
+        guard z > 1.02 else { return cg }
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        let cw = max(16.0, w / z)
+        let ch = max(16.0, h / z)
+        let rect = CGRect(
+            x: (w - cw) * 0.5,
+            y: (h - ch) * 0.5,
+            width: cw,
+            height: ch
+        ).integral
+        return cg.cropping(to: rect) ?? cg
+    }
+
     var body: some View {
         ZStack {
             CamTheme.canvasBlack
             if let cg = model.currentFrame {
-                Image(decorative: cg, scale: 1.0)
+                let displayCG = croppedFrame(cg, zoom: model.zoomScale)
+                Image(decorative: displayCG, scale: 1.0)
                     .resizable()
                     .scaledToFill()
-                    .scaleEffect(model.zoomScale)
                     .clipped()
             } else {
                 VStack(spacing: 6) {
