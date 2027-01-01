@@ -3,25 +3,36 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Single source of truth for the camera UI and backend orchestration.
-/// Uses iOS 16.5-compatible `ObservableObject` and `@Published`.
+/// Single source of truth for MiuiCam-Swift UI (`code.json` HyperOS Camera v1.1.0) & backend orchestration.
 @MainActor
 public final class CameraState: ObservableObject {
-    // MARK: - Mode & Lens State
+    // MARK: - Mode, Lens & Zoom State
     @Published public var mode: CameraMode = .photo
     @Published public var position: CameraPosition = .rear
     @Published public var lens: CameraLensOption = .wide
     @Published public var zoomFactor: CGFloat = 1.0
+    @Published public var zoomExpanded: Bool = false
+    @Published public var activeOverlay: CameraOverlayKind = .none
+    @Published public var showExposureSlider: Bool = false
+    @Published public var isSessionActive: Bool = false
 
-    // MARK: - Top Bar Controls
+    // MARK: - Top Bar & Quick Settings (`code.json` state.quickSettings)
     @Published public var flashMode: CameraFlashMode = .off
     @Published public var hdrMode: CameraHDRMode = .auto
     @Published public var aiEnabled: Bool = false
     @Published public var aspectRatio: CameraAspectRatio = .fourByThree
     @Published public var videoQuality: VideoQualityPreset = .fhd1080p30
     @Published public var timerDuration: CameraTimerDuration = .off
+    @Published public var timedBurstEnabled: Bool = false
+    @Published public var tiltShiftEnabled: Bool = false
+    @Published public var watermarkEnabled: Bool = false
+    @Published public var liveMomentsEnabled: Bool = false
     @Published public var gridEnabled: Bool = false
-    @Published public var isTopDrawerExpanded: Bool = false
+
+    public var isTopDrawerExpanded: Bool {
+        get { activeOverlay == .quickSettings }
+        set { activeOverlay = newValue ? .quickSettings : .none }
+    }
 
     // MARK: - Pro Mode Controls
     @Published public var proParams: ProCameraParameters = ProCameraParameters()
@@ -50,6 +61,7 @@ public final class CameraState: ObservableObject {
     private var recordingTimer: Timer?
     private var focusDismissWorkItem: DispatchWorkItem?
     private var bannerDismissWorkItem: DispatchWorkItem?
+    private var zoomCollapseWorkItem: DispatchWorkItem?
     private var countdownTask: Task<Void, Never>?
 
     public init(backend: CameraBackendProtocol) {
@@ -59,29 +71,56 @@ public final class CameraState: ObservableObject {
 
     public var latestCapture: CapturedMediaItem? { capturedItems.first }
 
+    /// Presets matching `code.json` (`photo`: [1, 2, 5.7], `video`: [1, 2, 3]).
     public var activeZoomPresets: [CGFloat] {
-        if position == .front {
+        if position == .front || lens == .macro {
             return [1.0]
         }
-        if lens == .macro {
-            return [1.0]
+        if mode.isVideoMode {
+            return [1.0, 2.0, 3.0]
         }
-        return capabilities.zoomPresets
+        return [1.0, 2.0, 5.7]
     }
 
+    /// Tanzanite S5KHM6 main camera supports up to 20x digital zoom in Photo modes, 6x in Video.
     public var maxAllowedZoom: CGFloat {
         if position == .front || lens == .macro { return 2.0 }
         switch mode {
-        case .video: return min(capabilities.maxZoom, 6.0)
-        case .ultraHD, .panorama: return 1.0
-        default: return capabilities.maxZoom
+        case .video, .slowMotion, .timeLapse, .dualVideo:
+            return min(capabilities.maxZoom, 6.0)
+        case .ultraHD, .panorama:
+            return 1.0
+        default:
+            return capabilities.maxZoom // 20.0x on S5KHM6
         }
+    }
+
+    /// Major arc dial tick marks for `ZoomArcDial`.
+    public var zoomArcMajorMarks: [CGFloat] {
+        if mode.isVideoMode {
+            return [1, 2, 3, 4, 5, 6]
+        }
+        if maxAllowedZoom >= 20.0 {
+            return [1, 2, 4, 6, 10, 15, 20]
+        }
+        return [1, 2, 4, 5, 6, 10]
+    }
+
+    /// Modes shown in the horizontal carousel (primary 5 + active more-sheet mode if selected).
+    public var visibleCarouselModes: [CameraMode] {
+        if CameraMode.carouselModes.contains(mode) {
+            return CameraMode.carouselModes
+        }
+        var items = CameraMode.carouselModes
+        items.append(mode)
+        return items
     }
 
     // MARK: - Lifecycle
 
     public func onAppear() {
         syncBackendConfiguration()
+        isSessionActive = true
         Task {
             await backend.startSession()
         }
@@ -90,34 +129,101 @@ public final class CameraState: ObservableObject {
     public func onDisappear() {
         cancelCountdown()
         stopRecordingTimer()
+        cancelZoomAutoCollapse()
+        isSessionActive = false
         backend.stopSession()
+    }
+
+    // MARK: - Overlays & Zoom Dial Auto-Collapse
+
+    public func toggleQuickSettings() {
+        hapticLight()
+        withAnimation(activeOverlay == .quickSettings ? DesignTokens.Motion.sheetExit : DesignTokens.Motion.sheetEnter) {
+            if activeOverlay == .quickSettings {
+                activeOverlay = .none
+            } else {
+                zoomExpanded = false
+                showExposureSlider = false
+                activeOverlay = .quickSettings
+            }
+        }
+    }
+
+    public func openMoreModes() {
+        guard !isRecording else { return }
+        hapticLight()
+        withAnimation(DesignTokens.Motion.sheetEnter) {
+            zoomExpanded = false
+            showExposureSlider = false
+            activeOverlay = .moreModes
+        }
+    }
+
+    public func dismissOverlay() {
+        guard activeOverlay != .none else { return }
+        withAnimation(DesignTokens.Motion.sheetExit) {
+            activeOverlay = .none
+        }
+    }
+
+    public func setZoomExpanded(_ expanded: Bool) {
+        cancelZoomAutoCollapse()
+        withAnimation(DesignTokens.Motion.controlToggle) {
+            zoomExpanded = expanded
+            if expanded {
+                showExposureSlider = false
+                activeOverlay = .none
+            }
+        }
+    }
+
+    public func scheduleZoomAutoCollapse(delay: TimeInterval = 1.0) {
+        cancelZoomAutoCollapse()
+        let item = DispatchWorkItem { [weak self] in
+            withAnimation(DesignTokens.Motion.controlToggle) {
+                self?.zoomExpanded = false
+            }
+        }
+        zoomCollapseWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    public func cancelZoomAutoCollapse() {
+        zoomCollapseWorkItem?.cancel()
+        zoomCollapseWorkItem = nil
     }
 
     // MARK: - Mode & Lens Actions
 
     public func selectMode(_ newMode: CameraMode) {
-        guard newMode != mode, !isRecording else { return }
-        hapticSelection()
-        mode = newMode
-        aspectRatio = newMode.defaultAspectRatio
-        if !newMode.supportsProControls {
-            selectedProControl = nil
+        guard !isRecording else { return }
+        let changed = (newMode != mode)
+        if changed {
+            hapticSelection()
+            mode = newMode
+            aspectRatio = newMode.defaultAspectRatio
+            if !newMode.supportsProControls {
+                selectedProControl = nil
+            }
+            if newMode.isVideoMode && flashMode != .torch {
+                flashMode = .off
+            }
+            if zoomFactor > maxAllowedZoom {
+                setZoom(1.0)
+            }
+            syncBackendConfiguration()
         }
-        if newMode.isVideoMode && flashMode != .torch {
-            flashMode = .off
+        if activeOverlay == .moreModes {
+            dismissOverlay()
         }
-        if zoomFactor > maxAllowedZoom {
-            setZoom(1.0)
-        }
-        syncBackendConfiguration()
     }
 
     public func stepMode(delta: Int) {
-        let all = CameraMode.allCases
-        guard let idx = all.firstIndex(of: mode) else { return }
+        let items = visibleCarouselModes
+        guard let idx = items.firstIndex(of: mode) else { return }
         let next = idx + delta
-        guard all.indices.contains(next) else { return }
-        selectMode(all[next])
+        guard items.indices.contains(next) else { return }
+        selectMode(items[next])
     }
 
     public func toggleCameraPosition() {
@@ -126,7 +232,7 @@ public final class CameraState: ObservableObject {
         position = (position == .rear) ? .front : .rear
         if position == .front {
             lens = .wide
-            zoomFactor = 1.0
+            setZoom(1.0)
         }
         syncBackendConfiguration()
         showTransientBanner(position == .front ? "Front 20MP" : lens.displayName)
@@ -136,9 +242,9 @@ public final class CameraState: ObservableObject {
         guard capabilities.supportsMacroLens, position == .rear, !isRecording else { return }
         hapticSelection()
         lens = (lens == .macro) ? .wide : .macro
-        zoomFactor = 1.0
+        setZoom(1.0)
         syncBackendConfiguration()
-        showTransientBanner(lens == .macro ? "Macro Mode (SC202V)" : "Main Wide (S5KHM6)")
+        showTransientBanner(lens == .macro ? "Macro (SC202V)" : "Wide 108MP (S5KHM6)")
     }
 
     public func setZoom(_ factor: CGFloat) {
@@ -148,7 +254,7 @@ public final class CameraState: ObservableObject {
         backend.setZoom(clamped)
     }
 
-    // MARK: - Top Bar Actions
+    // MARK: - Top Bar & Quick Settings Actions
 
     public func cycleFlash() {
         hapticLight()
@@ -179,14 +285,45 @@ public final class CameraState: ObservableObject {
         } else {
             aspectRatio = aspectRatio.next
             syncBackendConfiguration()
-            showTransientBanner("Frame \(aspectRatio.rawValue)")
+            showTransientBanner("Aspect \(aspectRatio.rawValue)")
         }
+    }
+
+    public func cycleAspectRatio() {
+        hapticLight()
+        aspectRatio = aspectRatio.next
+        syncBackendConfiguration()
+        showTransientBanner("Aspect \(aspectRatio.rawValue)")
     }
 
     public func cycleTimer() {
         hapticLight()
         timerDuration = timerDuration.next
         showTransientBanner("Timer: \(timerDuration.label)")
+    }
+
+    public func toggleTimedBurst() {
+        hapticLight()
+        timedBurstEnabled.toggle()
+        showTransientBanner(timedBurstEnabled ? "Timed Burst On" : "Timed Burst Off")
+    }
+
+    public func toggleTiltShift() {
+        hapticLight()
+        tiltShiftEnabled.toggle()
+        showTransientBanner(tiltShiftEnabled ? "Tilt-Shift On" : "Tilt-Shift Off")
+    }
+
+    public func toggleWatermark() {
+        hapticLight()
+        watermarkEnabled.toggle()
+        showTransientBanner(watermarkEnabled ? "Watermark On" : "Watermark Off")
+    }
+
+    public func toggleLiveMoments() {
+        hapticLight()
+        liveMomentsEnabled.toggle()
+        showTransientBanner(liveMomentsEnabled ? "Live Moments On" : "Live Moments Off")
     }
 
     public func toggleGrid() {
@@ -202,7 +339,7 @@ public final class CameraState: ObservableObject {
         showTransientBanner(proParams.rawCaptureEnabled ? "RAW10 Enabled" : "RAW10 Off")
     }
 
-    // MARK: - Pro Parameter Updates
+    // MARK: - Pro & Exposure Parameter Updates
 
     public func updateProParameters(_ mutate: (inout ProCameraParameters) -> Void) {
         mutate(&proParams)
@@ -226,6 +363,10 @@ public final class CameraState: ObservableObject {
     // MARK: - Viewfinder Focus
 
     public func handleTapToFocus(normalizedPoint: CGPoint) {
+        if activeOverlay != .none {
+            dismissOverlay()
+            return
+        }
         hapticLight()
         focusPoint = normalizedPoint
         focusExposureOffset = proParams.exposureBiasEV
@@ -413,7 +554,7 @@ public final class CameraState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: item)
     }
 
-    private func hapticLight() {
+    public func hapticLight() {
         let gen = UIImpactFeedbackGenerator(style: .light)
         gen.impactOccurred()
     }
@@ -438,7 +579,6 @@ public enum ProControlField: String, CaseIterable, Identifiable {
     case exposureBias = "EV"
 
     public var id: String { rawValue }
-
     public var title: String { rawValue }
 
     public func formattedValue(for params: ProCameraParameters) -> String {

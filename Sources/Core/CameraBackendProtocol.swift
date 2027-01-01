@@ -15,7 +15,7 @@ public enum CameraPosition: String, CaseIterable, Equatable {
     case front
 }
 
-/// Lens selection for multi-sensor rear arrays (tanzanite: wide + macro + depth).
+/// Lens selection for multi-sensor rear arrays (tanzanite: wide + macro).
 public enum CameraLensOption: String, CaseIterable, Identifiable, Equatable {
     case wide = "W"
     case macro = "M"
@@ -30,38 +30,72 @@ public enum CameraLensOption: String, CaseIterable, Identifiable, Equatable {
     }
 }
 
-/// Primary capture modes matching HyperOS/MIUI Camera layout order.
+/// Active modal/sheet overlay matching `code.json` (`none` | `quickSettings` | `moreModes`).
+public enum CameraOverlayKind: Equatable {
+    case none
+    case quickSettings
+    case moreModes
+}
+
+/// Primary & More capture modes matching `code.json` HyperOS Camera v1.1.0 layout order.
 public enum CameraMode: String, CaseIterable, Identifiable, Equatable {
-    case pro = "Pro"
+    // Primary carousel modes (`code.json` modeCarousel.items)
+    case ultraHD = "Ultra HD"
     case video = "Video"
     case photo = "Photo"
     case portrait = "Portrait"
     case night = "Night"
-    case ultraHD = "108MP"
-    case panorama = "Panorama"
+
+    // More Modes bottom sheet (`code.json` overlays.moreModes.items)
+    case pro = "Pro"
     case documents = "Documents"
+    case slowMotion = "Slow motion"
+    case timeLapse = "Time-lapse"
+    case dualVideo = "Dual video"
+    case longExposure = "Long exposure"
+    case panorama = "Panorama"
+    case aiWatermark = "AI Watermark"
 
     public var id: String { rawValue }
 
-    public var isVideoMode: Bool { self == .video }
+    /// Exact 5 primary modes displayed on the horizontal carousel (`code.json`).
+    public static let carouselModes: [CameraMode] = [.ultraHD, .video, .photo, .portrait, .night]
+
+    /// Exact modes shown in the 3-column More Modes bottom sheet (`code.json`).
+    public static let moreSheetModes: [CameraMode] = [
+        .pro, .documents, .slowMotion,
+        .timeLapse, .dualVideo, .longExposure,
+        .panorama, .aiWatermark
+    ]
+
+    public var isVideoMode: Bool {
+        switch self {
+        case .video, .slowMotion, .timeLapse, .dualVideo: return true
+        default: return false
+        }
+    }
 
     public var supportsProControls: Bool { self == .pro }
 
     public var supportsHDR: Bool {
         switch self {
-        case .photo, .portrait, .pro: return true
+        case .photo, .portrait, .pro, .ultraHD: return true
         default: return false
         }
     }
 
+    public var isDownloadableBadge: Bool {
+        self == .longExposure || self == .panorama
+    }
+
     public var defaultAspectRatio: CameraAspectRatio {
         switch self {
-        case .video, .panorama: return .sixteenByNine
+        case .video, .slowMotion, .timeLapse, .dualVideo, .panorama: return .sixteenByNine
         default: return .fourByThree
         }
     }
 
-    /// Extracted HyperOS vector PDF asset name for More Modes grid (`ic_mode_*`).
+    /// Bundled HyperOS PDF icon asset name (or fallback for modes rendered via custom vector glyph).
     public var iconAssetName: String {
         switch self {
         case .pro: return "cam_mode_pro"
@@ -72,6 +106,11 @@ public enum CameraMode: String, CaseIterable, Identifiable, Equatable {
         case .ultraHD: return "cam_mode_108mp"
         case .panorama: return "cam_mode_pano"
         case .documents: return "cam_mode_doc"
+        case .slowMotion: return "cam_mode_video"
+        case .timeLapse: return "cam_timer_off"
+        case .dualVideo: return "cam_mode_video"
+        case .longExposure: return "cam_mode_night"
+        case .aiWatermark: return "cam_ai_on"
         }
     }
 }
@@ -82,7 +121,6 @@ public enum CameraFlashMode: String, CaseIterable, Equatable {
     case on
     case torch
 
-    /// Extracted HyperOS top-bar vector PDF asset name (`ic_new_config_flash_*_top_mm.xml`).
     public var iconAssetName: String {
         switch self {
         case .off: return "cam_flash_off"
@@ -131,7 +169,6 @@ public enum CameraHDRMode: String, CaseIterable, Equatable {
 
     public var isActive: Bool { self != .off }
 
-    /// Extracted HyperOS top-bar HDR vector PDF asset name.
     public var iconAssetName: String {
         switch self {
         case .off: return "cam_hdr_off"
@@ -142,8 +179,8 @@ public enum CameraHDRMode: String, CaseIterable, Equatable {
 }
 
 public enum CameraAspectRatio: String, CaseIterable, Equatable {
-    case fourByThree = "4:3"
-    case sixteenByNine = "16:9"
+    case fourByThree = "3:4"
+    case sixteenByNine = "9:16"
     case square = "1:1"
     case full = "Full"
 
@@ -177,7 +214,6 @@ public enum CameraTimerDuration: Int, CaseIterable, Equatable {
         self == .off ? "Off" : "\(rawValue)s"
     }
 
-    /// Extracted HyperOS top-bar timer vector PDF asset name (`ic_top_config_timer_*.xml`).
     public var iconAssetName: String {
         switch self {
         case .off: return "cam_timer_off"
@@ -202,6 +238,20 @@ public enum VideoQualityPreset: String, CaseIterable, Equatable {
     case fhd1080p30 = "1080p 30"
     case fhd1080p60 = "1080p 60"
 
+    public var resolutionText: String {
+        switch self {
+        case .hd720p30: return "720"
+        case .fhd1080p30, .fhd1080p60: return "1080"
+        }
+    }
+
+    public var fpsText: String {
+        switch self {
+        case .hd720p30, .fhd1080p30: return "30"
+        case .fhd1080p60: return "60"
+        }
+    }
+
     public var next: VideoQualityPreset {
         switch self {
         case .hd720p30: return .fhd1080p30
@@ -213,17 +263,11 @@ public enum VideoQualityPreset: String, CaseIterable, Equatable {
 
 /// Manual ISP parameters exposed in Pro Mode.
 public struct ProCameraParameters: Equatable {
-    /// White balance in Kelvin (`nil` = Auto). Range: 2400...8000 K.
     public var whiteBalanceKelvin: Int?
-    /// Manual focus normalized position (`nil` = Auto AF). `0.0` macro .. `1.0` infinity.
     public var focusPosition: Double?
-    /// Shutter exposure duration in seconds (`nil` = Auto AE).
     public var shutterSeconds: Double?
-    /// ISO sensitivity (`nil` = Auto ISO). Range: 50...6400.
     public var iso: Int?
-    /// Exposure compensation in EV steps (`-4.0 ... +4.0`).
     public var exposureBiasEV: Double
-    /// Request unprocessed RAW10 / DNG alongside JPEG when supported by backend.
     public var rawCaptureEnabled: Bool
 
     public init(
@@ -323,21 +367,20 @@ public struct CameraBackendCapabilities: Equatable {
         self.diagnosticsEndpoint = diagnosticsEndpoint
     }
 
-    /// Default tanzanite (Redmi Note 14 4G) lens profile: S5KHM6 108MP main + SC202V macro.
+    /// Default tanzanite (Redmi Note 14 4G) lens profile: S5KHM6 108MP (20x zoom) + SC202V macro.
     public static let tanzaniteDefault = CameraBackendCapabilities(
         kind: .mock,
-        zoomPresets: [1.0, 2.0, 3.0],
+        zoomPresets: [1.0, 2.0, 5.7],
         minZoom: 1.0,
-        maxZoom: 10.0,
+        maxZoom: 20.0,
         supportsRaw10: true,
         supportsMacroLens: true,
-        sensorDescription: "S5KHM6 108MP (Mock ISP)",
+        sensorDescription: "S5KHM6 108MP (20x) + SC202V Macro",
         diagnosticsEndpoint: "mock://tanzanite-isp"
     )
 }
 
 /// Hardware-agnostic camera backend interface.
-/// `Sources/UI/` never talks to hardware directly; it goes through `CameraState` -> `CameraBackendProtocol`.
 @MainActor
 public protocol CameraBackendProtocol: AnyObject {
     var capabilities: CameraBackendCapabilities { get }

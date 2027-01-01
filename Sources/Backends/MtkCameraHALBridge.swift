@@ -40,12 +40,12 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
 
     public let capabilities = CameraBackendCapabilities(
         kind: .mtkHAL,
-        zoomPresets: [1.0, 2.0, 3.0],
+        zoomPresets: [1.0, 2.0, 5.7],
         minZoom: 1.0,
-        maxZoom: 10.0,
+        maxZoom: 20.0,
         supportsRaw10: true,
         supportsMacroLens: true,
-        sensorDescription: "MT6789 SENINF/CAMSV2 (S5KHM6 + OV20B40 + SC202V)",
+        sensorDescription: "MT6789 SENINF/CAMSV2 (S5KHM6 20x + OV20B40 + SC202V)",
         diagnosticsEndpoint: "/dev/mtkcam0"
     )
 
@@ -263,8 +263,9 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
                 lastManualFocusDac = -1
                 isp.reset()
                 af.reset()
-                Self.writeSysctlInt("kern.hakios.cam_gain", value: 3)
-                Self.writeSysctlInt("kern.hakios.cam_exposure", value: 800)
+                let initExp: Int32 = (currentMode == 4) ? 2600 : 800
+                Self.writeSysctlInt("kern.hakios.cam_gain", value: 4)
+                Self.writeSysctlInt("kern.hakios.cam_exposure", value: initExp)
                 let rc = Self.writeSysctlInt("kern.hakios.cam_stream", value: currentMode)
                 if rc != 0 {
                     // Fallback to SC202V macro if primary sensor mode fails
@@ -377,7 +378,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
                     let g = max(0, min(15, (manualISO / 100) - 1))
                     Self.writeSysctlInt("kern.hakios.cam_gain", value: Int32(g))
                 } else if let manualExpUs = snap.manualShutterUs {
-                    let lines = max(16, min(3600, manualExpUs / 25))
+                    let lines = max(16, min(6200, manualExpUs / 16))
                     Self.writeSysctlInt("kern.hakios.cam_exposure", value: Int32(lines))
                 } else {
                     isp.stepAutoExposure(meanLuma: res.meanLuma, evBias: snap.evBias, mode: currentMode)
@@ -766,8 +767,8 @@ private final class FastBayerISP {
     private var emaRGain: Double = 1.65
     private var emaBGain: Double = 1.85
     private var emaDigitalGain: Double = 1.0
-    private var curExposure: Int32 = 800
-    private var curGain: Int32 = 3
+    private var curExposure: Int32 = 2600
+    private var curGain: Int32 = 4
 
     init() {
         var lut = [UInt8](repeating: 0, count: 1024)
@@ -793,12 +794,12 @@ private final class FastBayerISP {
         emaRGain = 1.65
         emaBGain = 1.85
         emaDigitalGain = 1.0
-        curExposure = 800
-        curGain = 3
+        curExposure = 2600
+        curGain = 4
     }
 
     func stepAutoExposure(meanLuma: Double, evBias: Double, mode: Int32) {
-        let target = 230.0 * pow(2.0, max(-2.0, min(2.0, evBias)))
+        let target = 270.0 * pow(2.0, max(-2.0, min(2.0, evBias)))
         let luma = max(4.0, meanLuma)
         let ratio = target / luma
         if ratio > 0.86 && ratio < 1.16 {
@@ -808,11 +809,11 @@ private final class FastBayerISP {
         switch mode {
         case 1: maxExp = 820.0   // OV20B40 720p
         case 3: maxExp = 2200.0  // SC202V 1600x1200
-        default: maxExp = 1540.0 // S5KHM6 1080p
+        default: maxExp = 6200.0 // S5KHM6 1080p dynamic VTS up to 33.3 ms / 30 FPS (4x brighter indoors)
         }
 
         // Damped update to avoid oscillation
-        let step = 1.0 + (ratio - 1.0) * 0.45
+        let step = 1.0 + (ratio - 1.0) * 0.48
         var total = Double(curExposure) * Double(curGain + 1) * step
         total = max(48.0, min(maxExp * 16.0, total))
 
@@ -822,7 +823,7 @@ private final class FastBayerISP {
         } else {
             let g = min(15, max(1, Int(total / maxExp)))
             curGain = Int32(g)
-            curExposure = Int32(max(180, min(Int(maxExp), Int(total / Double(g + 1)))))
+            curExposure = Int32(max(240, min(Int(maxExp), Int(total / Double(g + 1)))))
         }
         var gVal = curGain
         var eVal = curExposure
@@ -1030,14 +1031,14 @@ private final class FastBayerISP {
             }
         }
 
-        // Gentle adaptive digital lift for dim scenes where hardware AE is near its ceiling
+        // Gentle adaptive digital lift for very dim scenes where hardware AE is near its ceiling
         let desiredDGain: Double
-        if meanLuma > 10.0 && meanLuma < 175.0 && curGain >= 10 {
-            desiredDGain = min(1.85, max(1.0, 175.0 / meanLuma))
+        if meanLuma > 8.0 && meanLuma < 215.0 && curGain >= 8 {
+            desiredDGain = min(2.20, max(1.0, 215.0 / meanLuma))
         } else {
             desiredDGain = 1.0
         }
-        emaDigitalGain = emaDigitalGain * 0.85 + desiredDGain * 0.15
+        emaDigitalGain = emaDigitalGain * 0.82 + desiredDGain * 0.18
 
         let roiMeanG = Double(roiGSum) / Double(max(1, roiCnt))
         let normDenom = Double(max(1, roiCnt)) * max(64.0, roiMeanG * roiMeanG)

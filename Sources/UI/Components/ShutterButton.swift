@@ -1,11 +1,9 @@
 import SwiftUI
 
-/// Strict 1:1 HyperOS 2 Bottom Capture Dock (`layout/f4p.xml` + `dimens.xml` `bpu..bqz`):
-/// - Left: `66pt` container / `54pt` circular gallery thumbnail (`dimen/bqz`, `dimen/bpu`, `cam_gallery` vector)
-/// - Center: `93pt` `CameraSnapView` (`dimen/bqn`), `74pt` ring (`4pt` stroke `dimen/bqm`), `61.8pt` Photo disc
-///   (`dimen/bqf`), `58.4pt` Video red disc (`dimen/bqk`, `#FB2020`), `25.5pt` stop squircle (`dimen/bqd`, `6pt` radius)
-/// - Right: `54pt` circular flip button (`dimen/bpz`, `#1FFFFFFF` fill, `cam_flip` `ic_vector_picker_cv.xml`)
-/// Zero SF Symbols; snappy `DesignTokens.Motion.shutterPress` & `controlToggle` springs.
+/// HyperOS Camera v1.1.0 Shutter Row (`code.json` bottomControls.sections.shutterRow):
+/// - Leading: `galleryThumbnail` rounded rectangle (`cornerRadius: 10`), shown in Video mode or when a capture exists
+/// - Center: `shutterButton` — `#FFFFFF` outer ring + thin black gap + `#FFFFFF` photo fill / `#FF1E1E` video fill
+/// - Trailing: `switchCameraButton` — circle `#1A1A1A` (`surfaceCircleBtn`) + `cam_flip` (`#FFFFFF`)
 public struct ShutterButton: View {
     @ObservedObject var state: CameraState
     @State private var isPressed: Bool = false
@@ -42,16 +40,15 @@ public struct ShutterButton: View {
         .frame(height: DesignTokens.BottomDock.shutterContainerSize)
     }
 
-    // MARK: - Center Concentric Shutter (`CameraSnapView`)
+    // MARK: - Center Concentric Shutter
 
     private var shutterCore: some View {
         Button(action: { state.handleShutterPressed() }) {
             ZStack {
+                // Outer white ring (`shutterRing`)
                 Circle()
                     .stroke(
-                        state.mode == .pro
-                            ? DesignTokens.Colors.accentYellow
-                            : DesignTokens.Colors.textPrimary,
+                        DesignTokens.Colors.textPrimary,
                         lineWidth: DesignTokens.BottomDock.shutterRingLineWidth
                     )
                     .frame(
@@ -61,7 +58,7 @@ public struct ShutterButton: View {
 
                 if state.countdownRemaining > 0 {
                     Circle()
-                        .fill(DesignTokens.Colors.accentYellow)
+                        .fill(DesignTokens.Colors.accentActive)
                         .frame(
                             width: DesignTokens.BottomDock.shutterInnerPhotoDiameter,
                             height: DesignTokens.BottomDock.shutterInnerPhotoDiameter
@@ -88,11 +85,7 @@ public struct ShutterButton: View {
                     .animation(DesignTokens.Motion.controlToggle, value: state.isRecording)
                 } else {
                     Circle()
-                        .fill(
-                            state.mode == .night
-                                ? DesignTokens.Colors.accentYellow
-                                : DesignTokens.Colors.textPrimary
-                        )
+                        .fill(DesignTokens.Colors.textPrimary)
                         .frame(
                             width: DesignTokens.BottomDock.shutterInnerPhotoDiameter,
                             height: DesignTokens.BottomDock.shutterInnerPhotoDiameter
@@ -116,7 +109,7 @@ public struct ShutterButton: View {
         .accessibilityLabel(state.mode.isVideoMode ? (state.isRecording ? "Stop recording" : "Start recording") : "Take photo")
     }
 
-    // MARK: - Left: 54pt Gallery Thumbnail or Recording Pause/Resume
+    // MARK: - Leading: Rounded-Rect Gallery Thumbnail (`radius: 10`) or Recording Pause
 
     @ViewBuilder
     private var leftAccessory: some View {
@@ -124,25 +117,25 @@ public struct ShutterButton: View {
             Button(action: { state.toggleRecordingPause() }) {
                 ZStack {
                     Circle()
-                        .fill(DesignTokens.Colors.operationFill12)
+                        .fill(DesignTokens.Colors.surfaceCircleBtn)
                         .frame(
-                            width: DesignTokens.BottomDock.thumbnailDiameter,
-                            height: DesignTokens.BottomDock.thumbnailDiameter
+                            width: DesignTokens.BottomDock.flipButtonDiameter,
+                            height: DesignTokens.BottomDock.flipButtonDiameter
                         )
                     CamVectorIcon(
                         state.isRecordingPaused ? DesignTokens.Icons.recPlay : DesignTokens.Icons.recPause,
-                        size: 22,
+                        size: 20,
                         color: DesignTokens.Colors.textPrimary
                     )
                 }
             }
             .buttonStyle(.plain)
             .accessibilityLabel(state.isRecordingPaused ? "Resume recording" : "Pause recording")
-        } else {
+        } else if state.latestCapture != nil || state.mode.isVideoMode {
             Button(action: { state.showGallerySheet = true }) {
                 ZStack {
-                    Circle()
-                        .fill(DesignTokens.Colors.operationFill12)
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous)
+                        .fill(DesignTokens.Colors.surfaceCircleBtn)
                         .frame(
                             width: DesignTokens.BottomDock.thumbnailDiameter,
                             height: DesignTokens.BottomDock.thumbnailDiameter
@@ -156,26 +149,33 @@ public struct ShutterButton: View {
                                 width: DesignTokens.BottomDock.thumbnailDiameter,
                                 height: DesignTokens.BottomDock.thumbnailDiameter
                             )
-                            .clipShape(Circle())
+                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous))
                     } else {
                         CamVectorIcon(
                             DesignTokens.Icons.gallery,
-                            size: 24,
-                            color: DesignTokens.Colors.modeInactiveText
+                            size: 22,
+                            color: DesignTokens.Colors.textSecondary
                         )
                     }
                 }
                 .overlay(
-                    Circle()
-                        .stroke(DesignTokens.Colors.hairlineWhite20, lineWidth: 1.0)
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous)
+                        .stroke(DesignTokens.Colors.hairlineWhite20, lineWidth: 0.75)
                 )
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open captured photos")
+        } else {
+            // `code.json`: photo mode hides empty gallery slot with black chrome fallback
+            Color.clear
+                .frame(
+                    width: DesignTokens.BottomDock.thumbnailDiameter,
+                    height: DesignTokens.BottomDock.thumbnailDiameter
+                )
         }
     }
 
-    // MARK: - Right: 54pt Flip Camera (`ic_vector_picker_cv.xml`) or Video Snapshot
+    // MARK: - Trailing: Circle Flip Camera Button (`#1A1A1A`) or Video Snapshot
 
     @ViewBuilder
     private var rightAccessory: some View {
@@ -183,7 +183,7 @@ public struct ShutterButton: View {
             Button(action: { state.captureVideoSnapshot() }) {
                 ZStack {
                     Circle()
-                        .fill(DesignTokens.Colors.operationFill12)
+                        .fill(DesignTokens.Colors.surfaceCircleBtn)
                         .frame(
                             width: DesignTokens.BottomDock.flipButtonDiameter,
                             height: DesignTokens.BottomDock.flipButtonDiameter
@@ -199,14 +199,14 @@ public struct ShutterButton: View {
             Button(action: { state.toggleCameraPosition() }) {
                 ZStack {
                     Circle()
-                        .fill(DesignTokens.Colors.operationFill12)
+                        .fill(DesignTokens.Colors.surfaceCircleBtn)
                         .frame(
                             width: DesignTokens.BottomDock.flipButtonDiameter,
                             height: DesignTokens.BottomDock.flipButtonDiameter
                         )
                     CamVectorIcon(
                         DesignTokens.Icons.flipCamera,
-                        size: 32,
+                        size: DesignTokens.BottomDock.flipGlyphSize,
                         color: DesignTokens.Colors.textPrimary
                     )
                     .rotationEffect(.degrees(state.position == .front ? 180 : 0))
