@@ -45,7 +45,8 @@ jobs:
         run: |
           APP_PATH="build/Release-iphoneos/MiuiCam-Swift.app"
           test -d "$APP_PATH"
-          codesign --force --deep --sign - "$APP_PATH"
+          codesign --force --deep --sign - --entitlements Sources/Resources/MiuiCam.entitlements "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
           (cd dist && zip -qry ../MiuiCam-Swift-ios16.5-arm64.ipa Payload)

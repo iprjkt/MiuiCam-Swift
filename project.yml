@@ -23,6 +23,7 @@ targets:
       - path: Sources
         excludes:
           - Resources/Info.plist
+          - Resources/MiuiCam.entitlements
     settings:
       base:
         INFOPLIST_FILE: Sources/Resources/Info.plist

@@ -28,6 +28,8 @@
     <string>MiuiCam-Swift accesses the camera hardware to display a live viewfinder and capture photos and videos.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>MiuiCam-Swift accesses the microphone to record audio during video capture.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>MiuiCam-Swift accesses your photo library to save and view captured photos and videos.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>MiuiCam-Swift saves captured photos and videos to your photo library.</string>
     <key>UIAppFonts</key>
