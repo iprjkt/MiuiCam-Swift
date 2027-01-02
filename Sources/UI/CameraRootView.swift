@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import SwiftUI
 import UIKit
 
@@ -11,6 +13,8 @@ public struct CameraRootView: View {
     @ObservedObject var state: CameraState
     @State private var pinchBaseZoom: CGFloat = 1.0
     @State private var isPinching: Bool = false
+    @State private var evDragStartValue: Double? = nil
+    @State private var lastEvQuantized: Double = 0.0
 
     public init(state: CameraState) {
         self.state = state
@@ -108,8 +112,8 @@ public struct CameraRootView: View {
                                 .padding(.bottom, 10)
                         }
 
-                        // Zoom Pill / Floating Buttons / Expanded Full-Width ZoomArcDial
-                        if !state.isRecording && !state.showFilterTray && !state.showExposureSlider {
+                        // Zoom Pill / Expanded ZoomArcDial stay visible & interactive while recording Video
+                        if !state.showFilterTray && !state.showExposureSlider {
                             viewfinderBottomControls
                         }
                     }
@@ -198,75 +202,15 @@ public struct CameraRootView: View {
                         ZoomSelector(state: state)
                     }
 
-                    HStack(alignment: .bottom) {
-                        // Bottom-left: Authentic APK `cam_ev` (`±` circle)
-                        Button(action: {
-                            state.hapticLight()
-                            withAnimation(DesignTokens.Motion.controlToggle) {
-                                state.showFilterTray = false
-                                state.showExposureSlider.toggle()
-                            }
-                        }) {
-                            ZStack {
-                                HyperOSGlassSurface(
-                                    shape: Circle(),
-                                    enableLiveBlur: state.enableLiveBlur,
-                                    material: .ultraThinMaterial,
-                                    darkTintOpacity: 0.32,
-                                    fallbackColor: DesignTokens.Colors.surfaceFloating
-                                )
-                                .frame(
-                                    width: DesignTokens.ZoomPill.sideActionDiameter,
-                                    height: DesignTokens.ZoomPill.sideActionDiameter
-                                )
-                                CamVectorIcon(
-                                    DesignTokens.Icons.ev,
-                                    size: 28,
-                                    color: abs(state.proParams.exposureBiasEV) >= 0.05
-                                        ? DesignTokens.Colors.accentActive
-                                        : DesignTokens.Colors.textPrimary
-                                )
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Exposure compensation")
-
-                        Spacer()
-
-                        // Bottom-right vertical stack: Authentic APK `cam_glens` + `cam_filter`
-                        VStack(spacing: 12) {
-                            if state.capabilities.supportsMacroLens && state.position == .rear {
-                                Button(action: { state.toggleMacroLens() }) {
-                                    ZStack {
-                                        HyperOSGlassSurface(
-                                            shape: Circle(),
-                                            enableLiveBlur: state.enableLiveBlur,
-                                            material: .ultraThinMaterial,
-                                            darkTintOpacity: 0.32,
-                                            fallbackColor: DesignTokens.Colors.surfaceFloating
-                                        )
-                                        .frame(
-                                            width: DesignTokens.ZoomPill.sideActionDiameter,
-                                            height: DesignTokens.ZoomPill.sideActionDiameter
-                                        )
-                                        CamVectorIcon(
-                                            DesignTokens.Icons.glens,
-                                            size: 26,
-                                            color: state.lens == .macro
-                                                ? DesignTokens.Colors.accentActive
-                                                : DesignTokens.Colors.textPrimary
-                                        )
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Toggle Macro Lens")
-                            }
-
+                    // Side utility buttons (EV, Macro lens switch, Filters) hide during active recording
+                    if !state.isRecording {
+                        HStack(alignment: .bottom) {
+                            // Bottom-left: Authentic APK `cam_ev` (`±` circle)
                             Button(action: {
                                 state.hapticLight()
                                 withAnimation(DesignTokens.Motion.controlToggle) {
-                                    state.showExposureSlider = false
-                                    state.showFilterTray.toggle()
+                                    state.showFilterTray = false
+                                    state.showExposureSlider.toggle()
                                 }
                             }) {
                                 ZStack {
@@ -282,19 +226,83 @@ public struct CameraRootView: View {
                                         height: DesignTokens.ZoomPill.sideActionDiameter
                                     )
                                     CamVectorIcon(
-                                        DesignTokens.Icons.filter,
-                                        size: 22,
-                                        color: state.selectedFilterName != "Original"
+                                        DesignTokens.Icons.ev,
+                                        size: 28,
+                                        color: abs(state.proParams.exposureBiasEV) >= 0.05
                                             ? DesignTokens.Colors.accentActive
                                             : DesignTokens.Colors.textPrimary
                                     )
                                 }
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Filters")
+                            .accessibilityLabel("Exposure compensation")
+
+                            Spacer()
+
+                            // Bottom-right vertical stack: Authentic APK `cam_glens` + `cam_filter`
+                            VStack(spacing: 12) {
+                                if state.capabilities.supportsMacroLens && state.position == .rear {
+                                    Button(action: { state.toggleMacroLens() }) {
+                                        ZStack {
+                                            HyperOSGlassSurface(
+                                                shape: Circle(),
+                                                enableLiveBlur: state.enableLiveBlur,
+                                                material: .ultraThinMaterial,
+                                                darkTintOpacity: 0.32,
+                                                fallbackColor: DesignTokens.Colors.surfaceFloating
+                                            )
+                                            .frame(
+                                                width: DesignTokens.ZoomPill.sideActionDiameter,
+                                                height: DesignTokens.ZoomPill.sideActionDiameter
+                                            )
+                                            CamVectorIcon(
+                                                DesignTokens.Icons.glens,
+                                                size: 26,
+                                                color: state.lens == .macro
+                                                    ? DesignTokens.Colors.accentActive
+                                                    : DesignTokens.Colors.textPrimary
+                                            )
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Toggle Macro Lens")
+                                }
+
+                                Button(action: {
+                                    state.hapticLight()
+                                    withAnimation(DesignTokens.Motion.controlToggle) {
+                                        state.showExposureSlider = false
+                                        state.showFilterTray.toggle()
+                                    }
+                                }) {
+                                    ZStack {
+                                        HyperOSGlassSurface(
+                                            shape: Circle(),
+                                            enableLiveBlur: state.enableLiveBlur,
+                                            material: .ultraThinMaterial,
+                                            darkTintOpacity: 0.32,
+                                            fallbackColor: DesignTokens.Colors.surfaceFloating
+                                        )
+                                        .frame(
+                                            width: DesignTokens.ZoomPill.sideActionDiameter,
+                                            height: DesignTokens.ZoomPill.sideActionDiameter
+                                        )
+                                        CamVectorIcon(
+                                            DesignTokens.Icons.filter,
+                                            size: 22,
+                                            color: state.selectedFilterName != "Original"
+                                                ? DesignTokens.Colors.accentActive
+                                                : DesignTokens.Colors.textPrimary
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Filters")
+                            }
                         }
+                        .padding(.horizontal, DesignTokens.TopBar.horizontalPadding)
+                        .transition(.opacity)
                     }
-                    .padding(.horizontal, DesignTokens.TopBar.horizontalPadding)
                 }
                 .padding(.bottom, 14)
                 .opacity(state.zoomExpanded ? 0.0 : 1.0)
@@ -344,9 +352,10 @@ public struct CameraRootView: View {
                         .foregroundColor(DesignTokens.Colors.textSecondary.opacity(0.75))
                 }
 
-                // EV Tick Ruler with smooth edge-fade mask; center amber needle stays crisp at full opacity
+                // Full-width responsive EV Tick Ruler: drag from ANY point or tap anywhere
                 GeometryReader { geo in
-                    let shift = (0.5 - CGFloat(evNorm)) * (geo.size.width * 0.55)
+                    let rulerW = max(120, geo.size.width)
+                    let shift = (CGFloat(evNorm) - 0.5) * (rulerW * 0.55)
                     ZStack {
                         // White tick marks with horizontal edge-fade gradient mask
                         HStack(spacing: 0) {
@@ -358,9 +367,9 @@ public struct CameraRootView: View {
                                 if i < 36 { Spacer(minLength: 0) }
                             }
                         }
-                        .frame(width: geo.size.width * 1.15)
+                        .frame(width: rulerW * 1.15)
                         .offset(x: shift)
-                        .frame(width: geo.size.width, height: 26)
+                        .frame(width: rulerW, height: 40)
                         .clipped()
                         .mask(
                             LinearGradient(
@@ -379,23 +388,45 @@ public struct CameraRootView: View {
                         Capsule()
                             .fill(DesignTokens.Colors.accentActive)
                             .frame(width: 2.2, height: 22)
-
-                        // Invisible smooth scrub slider covering full ruler width
-                        Slider(
-                            value: Binding(
-                                get: { state.proParams.exposureBiasEV },
-                                set: { v in
-                                    let q = (v * 3.0).rounded() / 3.0
-                                    state.updateProParameters { $0.exposureBiasEV = q }
-                                }
-                            ),
-                            in: -2.0...2.0,
-                            step: 1.0 / 3.0
-                        )
-                        .opacity(0.02)
                     }
+                    .frame(width: rulerW, height: 44)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                if evDragStartValue == nil {
+                                    evDragStartValue = state.proParams.exposureBiasEV
+                                    lastEvQuantized = state.proParams.exposureBiasEV
+                                }
+                                let base = evDragStartValue ?? state.proParams.exposureBiasEV
+                                let span = max(130.0, rulerW * 0.72)
+                                let raw = base + Double(value.translation.width / span) * 4.0
+                                let clamped = min(2.0, max(-2.0, raw))
+                                let snapped = (clamped * 3.0).rounded() / 3.0
+                                let q = abs(snapped) < 0.05 ? 0.0 : snapped
+                                if abs(q - lastEvQuantized) >= 0.1 {
+                                    lastEvQuantized = q
+                                    state.hapticLight()
+                                }
+                                state.updateProParameters { $0.exposureBiasEV = q }
+                            }
+                            .onEnded { value in
+                                // Support direct tap anywhere along the ruler to jump to that EV
+                                if abs(value.translation.width) < 4.0 {
+                                    let frac = min(1.0, max(0.0, value.location.x / rulerW))
+                                    let raw = -2.0 + Double(frac) * 4.0
+                                    let snapped = (raw * 3.0).rounded() / 3.0
+                                    let q = abs(snapped) < 0.05 ? 0.0 : snapped
+                                    state.hapticLight()
+                                    withAnimation(DesignTokens.Motion.controlToggle) {
+                                        state.updateProParameters { $0.exposureBiasEV = q }
+                                    }
+                                }
+                                evDragStartValue = nil
+                            }
+                    )
                 }
-                .frame(height: 26)
+                .frame(height: 44)
             }
         }
         .padding(.horizontal, 18)
@@ -801,6 +832,7 @@ private struct FocusBracketView: View {
 private struct GalleryReviewSheet: View {
     @ObservedObject var state: CameraState
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedItem: CapturedMediaItem? = nil
 
     var body: some View {
         NavigationView {
@@ -816,7 +848,7 @@ private struct GalleryReviewSheet: View {
                         Text("No Captures Yet")
                             .font(DesignTokens.Typography.miSans(size: 16, weight: .semibold))
                             .foregroundColor(DesignTokens.Colors.textPrimary)
-                        Text("Captured photos appear here and are saved automatically to Photos.")
+                        Text("Captured photos and videos appear here and are saved automatically to Photos.")
                             .font(DesignTokens.Typography.miSans(size: 13, weight: .regular))
                             .foregroundColor(DesignTokens.Colors.textSecondary)
                             .multilineTextAlignment(.center)
@@ -824,26 +856,46 @@ private struct GalleryReviewSheet: View {
                     }
                 } else {
                     List(state.capturedItems) { item in
-                        HStack(spacing: 12) {
-                            if let cg = item.thumbnailImage {
-                                Image(decorative: cg, scale: 1.0)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 56, height: 56)
-                                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous))
-                            }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.summary)
-                                    .font(DesignTokens.Typography.miSans(size: 13.5, weight: .semibold))
-                                    .foregroundColor(DesignTokens.Colors.textPrimary)
-                                if let path = item.fileURL?.path {
-                                    Text(path)
-                                        .font(DesignTokens.Typography.miSans(size: 11, weight: .regular, monospacedDigits: true))
-                                        .foregroundColor(DesignTokens.Colors.textMuted48)
-                                        .lineLimit(1)
+                        Button(action: { selectedItem = item }) {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    if let cg = item.thumbnailImage {
+                                        Image(decorative: cg, scale: 1.0)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 56, height: 56)
+                                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous)
+                                            .fill(DesignTokens.Colors.surfaceCircleBtn)
+                                            .frame(width: 56, height: 56)
+                                    }
+                                    if item.mode.isVideoMode {
+                                        Circle()
+                                            .fill(Color.black.opacity(0.55))
+                                            .frame(width: 24, height: 24)
+                                        CamVectorIcon(
+                                            DesignTokens.Icons.recPlay,
+                                            size: 12,
+                                            color: DesignTokens.Colors.textPrimary
+                                        )
+                                    }
                                 }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.summary)
+                                        .font(DesignTokens.Typography.miSans(size: 13.5, weight: .semibold))
+                                        .foregroundColor(DesignTokens.Colors.textPrimary)
+                                    if let url = item.fileURL {
+                                        Text(url.lastPathComponent)
+                                            .font(DesignTokens.Typography.miSans(size: 11, weight: .regular, monospacedDigits: true))
+                                            .foregroundColor(DesignTokens.Colors.textMuted48)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
                             }
                         }
+                        .buttonStyle(.plain)
                         .listRowBackground(DesignTokens.Colors.miuixSurfaceContainer)
                     }
                     .scrollContentBackground(.hidden)
@@ -860,6 +912,54 @@ private struct GalleryReviewSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(item: $selectedItem) { item in
+            MediaDetailViewer(item: item)
+        }
+    }
+}
+
+private struct MediaDetailViewer: View {
+    let item: CapturedMediaItem
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer? = nil
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                DesignTokens.Colors.canvasBlack.ignoresSafeArea()
+                if item.mode.isVideoMode, let url = item.fileURL, FileManager.default.fileExists(atPath: url.path) {
+                    if let player {
+                        VideoPlayer(player: player)
+                            .ignoresSafeArea(edges: .bottom)
+                    }
+                } else if let cg = item.thumbnailImage {
+                    Image(decorative: cg, scale: 1.0)
+                        .resizable()
+                        .scaledToFit()
+                }
+            }
+            .navigationTitle(item.summary)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Close") { dismiss() }
+                        .font(DesignTokens.Typography.miSans(size: 15, weight: .semibold))
+                        .foregroundColor(DesignTokens.Colors.accentActive)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if item.mode.isVideoMode, let url = item.fileURL {
+                let p = AVPlayer(url: url)
+                player = p
+                p.play()
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
     }
 }
 

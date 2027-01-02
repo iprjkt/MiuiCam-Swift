@@ -460,6 +460,7 @@ public final class CameraState: ObservableObject {
         guard isRecording else { return }
         hapticLight()
         isRecordingPaused.toggle()
+        backend.setVideoRecordingPaused(isRecordingPaused)
         showTransientBanner(isRecordingPaused ? "Recording Paused" : "Recording Resumed")
     }
 
@@ -530,8 +531,13 @@ public final class CameraState: ObservableObject {
 
     private func startVideoCapture() {
         hapticMedium()
-        isRecording = true
-        isRecordingPaused = false
+        withAnimation(DesignTokens.Motion.controlToggle) {
+            activeOverlay = .none
+            showExposureSlider = false
+            showFilterTray = false
+            isRecording = true
+            isRecordingPaused = false
+        }
         recordingElapsedSeconds = 0
         backend.startVideoRecording(quality: videoQuality)
         recordingTimer?.invalidate()
@@ -545,14 +551,21 @@ public final class CameraState: ObservableObject {
 
     private func stopVideoCapture() {
         hapticMedium()
+        let durationText = formattedRecordingTime
         isRecording = false
         isRecordingPaused = false
         stopRecordingTimer()
+        showTransientBanner("Saving video...")
         Task { [weak self] in
             guard let self else { return }
             if let item = await self.backend.stopVideoRecording() {
                 self.capturedItems.insert(item, at: 0)
-                self.showTransientBanner("Saved Video (\(self.formattedRecordingTime))")
+                if self.capturedItems.count > 24 {
+                    self.capturedItems.removeLast(self.capturedItems.count - 24)
+                }
+                self.showTransientBanner("Saved Video (\(durationText))")
+            } else {
+                self.showTransientBanner("Video save failed")
             }
         }
     }

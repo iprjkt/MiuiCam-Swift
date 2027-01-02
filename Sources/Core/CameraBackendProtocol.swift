@@ -417,5 +417,12 @@ public protocol CameraBackendProtocol: AnyObject {
         pro: ProCameraParameters
     ) async -> CapturedMediaItem?
     func startVideoRecording(quality: VideoQualityPreset)
+    func setVideoRecordingPaused(_ paused: Bool)
     func stopVideoRecording() async -> CapturedMediaItem?
+}
+
+public extension CameraBackendProtocol {
+    func setVideoRecordingPaused(_ paused: Bool) {
+        _ = paused
+    }
 }

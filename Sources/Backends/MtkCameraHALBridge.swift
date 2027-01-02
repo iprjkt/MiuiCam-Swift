@@ -1,9 +1,13 @@
+import AVFoundation
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Darwin
 import Foundation
 import Photos
 import SwiftUI
 import UIKit
+import VideoToolbox
 
 /// Wire contract between `MiuiCam-Swift` and optional `mtkcamd` userspace ISP daemon.
 /// When `/dev/mtkcam0` is present directly (HakiOS MT6789 M3 kernel driver), `MtkCameraHALBridge`
@@ -56,11 +60,13 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     private let surfaceModel = MtkPreviewSurfaceModel()
     private let streamQueue = DispatchQueue(label: "com.hakios.miuicamera.mtkstream", qos: .userInteractive)
     private let workerState = StreamWorkerState()
+    private let videoRecorder = MtkVideoRecorder()
 
     private var activeSlot: Int = 0 // 0=cam0 S5KHM6, 1=cam1 OV20B40, 3=cam3 SC202V
     private var activeKernelMode: Int32 = 4 // 4=S5KHM6 1080p, 3=SC202V 1600x1200, 1=OV20B40 720p
     private var isStreaming: Bool = false
     private var lastZoom: CGFloat = 1.0
+    private var lastAspectRatio: CameraAspectRatio = .fourByThree
     private var lastFlash: CameraFlashMode = .off
     private var lastPro: ProCameraParameters = ProCameraParameters()
     private var bgObserver: NSObjectProtocol?
@@ -109,6 +115,8 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     public func stopSession() {
         guard isStreaming else { return }
         isStreaming = false
+        workerState.setRecording(false, paused: false)
+        videoRecorder.abortRecording()
         workerState.setRunning(false, mode: 0, orientation: .rearMain90CW)
         Self.writeSysctlInt("kern.hakios.cam_stream", value: 0)
         Self.setTorchLevel(0)
@@ -144,8 +152,10 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
         let changed = (newMode != activeKernelMode) || (newSlot != activeSlot)
         activeSlot = newSlot
         activeKernelMode = newMode
+        lastAspectRatio = aspectRatio
         surfaceModel.activeSensorName = newName
-        _ = (mode, aspectRatio, videoQuality)
+        workerState.setAspectRatio(aspectRatio)
+        _ = (mode, videoQuality)
 
         if isStreaming && changed {
             surfaceModel.statusLine = "Switching to \(newName)..."
@@ -168,6 +178,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     public func setZoom(_ factor: CGFloat) {
         lastZoom = max(1.0, min(20.0, factor))
         surfaceModel.zoomScale = lastZoom
+        workerState.setZoom(lastZoom)
     }
 
     public func setFlashMode(_ mode: CameraFlashMode) {
@@ -226,20 +237,40 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     }
 
     public func startVideoRecording(quality: VideoQualityPreset) {
-        _ = quality
+        videoRecorder.beginRecording(aspectRatio: lastAspectRatio, quality: quality)
+        workerState.setRecording(true, paused: false)
+    }
+
+    public func setVideoRecordingPaused(_ paused: Bool) {
+        workerState.setRecordingPaused(paused)
+        videoRecorder.setPaused(paused)
     }
 
     public func stopVideoRecording() async -> CapturedMediaItem? {
-        guard let frame = surfaceModel.currentFrame else { return nil }
+        workerState.setRecording(false, paused: false)
+        let fallbackFrame = surfaceModel.currentFrame
         let sensorName = surfaceModel.activeSensorName
-        let saved = await Task.detached(priority: .userInitiated) {
-            Self.saveJPEGAndImportToPhotos(frame)
+        let zoom = lastZoom
+        let aspect = lastAspectRatio
+
+        guard let result = await videoRecorder.finishRecording(
+            fallbackFrame: fallbackFrame,
+            zoom: zoom,
+            aspect: aspect
+        ) else {
+            return nil
+        }
+
+        let imported = await Task.detached(priority: .userInitiated) {
+            Self.importVideoToPhotos(url: result.url)
         }.value
+
+        let photosNote = imported ? " • Photos" : " • Local"
         return CapturedMediaItem(
             mode: .video,
-            fileURL: saved.url,
-            summary: "\(sensorName) • Snapshot",
-            thumbnailImage: frame
+            fileURL: result.url,
+            summary: "\(sensorName) • \(result.codecLabel) • \(result.frameCount)f\(photosNote)",
+            thumbnailImage: result.thumbnail ?? fallbackFrame
         )
     }
 
@@ -398,6 +429,9 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
             }
 
             if let cg = Self.makeCGImage(rgba: rgbaBuf, width: res.outWidth, height: res.outHeight) {
+                if snap.isRecording && !snap.isRecordingPaused {
+                    videoRecorder.enqueueFrame(cg: cg, zoom: snap.zoom, aspect: snap.aspectRatio)
+                }
                 let afTag = supportsVcmAF ? " • \(af.statusLabel)" : ""
                 let fpsStr = "\(hdr.width)×\(hdr.height) RAW10 • #\(hdr.sequence)\(afTag)"
                 Task { @MainActor [weak self] in
@@ -497,6 +531,515 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
         }
         return (url, savedToPhotos)
     }
+
+    nonisolated private static func importVideoToPhotos(url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let opts = PHAssetResourceCreationOptions()
+        opts.originalFilename = url.lastPathComponent
+        opts.shouldMoveFile = false
+        do {
+            try PHPhotoLibrary.shared().performChangesAndWait {
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .video, fileURL: url, options: opts)
+            }
+            return true
+        } catch {
+            if UIVideoAtPathIsCompatibleWithSavedPhotosAlbum(url.path) {
+                DispatchQueue.main.async {
+                    UISaveVideoAtPathToSavedPhotosAlbum(url.path, nil, nil, nil)
+                }
+                return true
+            }
+            return false
+        }
+    }
+}
+
+// MARK: - HakiOS-Safe Video Recorder (AVAssetWriter: H.264 MP4 with automatic Motion-JPEG MOV fallback)
+
+private final class MtkVideoRecorder: @unchecked Sendable {
+    struct FinishResult {
+        let url: URL
+        let codecLabel: String
+        let frameCount: Int
+        let thumbnail: CGImage?
+    }
+
+    private let videoQueue = DispatchQueue(label: "com.hakios.miuicamera.videowriter", qos: .userInitiated)
+    private let lock = NSLock()
+
+    // Protected by `lock`
+    private var isActive: Bool = false
+    private var isEncodingFrame: Bool = false
+    private var isPaused: Bool = false
+    private var pauseStartNs: UInt64 = 0
+    private var totalPausedNs: UInt64 = 0
+
+    // Accessed exclusively on `videoQueue`
+    private var writer: AVAssetWriter?
+    private var videoInput: AVAssetWriterInput?
+    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var outputURL: URL?
+    private var usingH264: Bool = false
+    private var videoWidth: Int = 0
+    private var videoHeight: Int = 0
+    private var targetBitrate: Int = 5_000_000
+    private var startWallNs: UInt64 = 0
+    private var lastPTS: CMTime = .invalid
+    private var framesWritten: Int = 0
+    private var firstThumbnail: CGImage?
+    private var cachedH264Available: Bool?
+
+    func beginRecording(aspectRatio: CameraAspectRatio, quality: VideoQualityPreset) {
+        let bitrate: Int
+        switch quality {
+        case .hd720p30: bitrate = 3_500_000
+        case .fhd1080p30: bitrate = 5_500_000
+        case .fhd1080p60: bitrate = 8_000_000
+        }
+        _ = aspectRatio
+
+        lock.lock()
+        isActive = true
+        isEncodingFrame = false
+        isPaused = false
+        pauseStartNs = 0
+        totalPausedNs = 0
+        lock.unlock()
+
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            self.cleanupWriter(deleteFile: true)
+            self.targetBitrate = bitrate
+            self.startWallNs = 0
+            self.lastPTS = .invalid
+            self.framesWritten = 0
+            self.firstThumbnail = nil
+        }
+    }
+
+    func setPaused(_ paused: Bool) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        defer { lock.unlock() }
+        guard isActive else { return }
+        if paused && !isPaused {
+            isPaused = true
+            pauseStartNs = nowNs
+        } else if !paused && isPaused {
+            isPaused = false
+            if pauseStartNs > 0 && nowNs > pauseStartNs {
+                totalPausedNs &+= (nowNs - pauseStartNs)
+            }
+            pauseStartNs = 0
+        }
+    }
+
+    func abortRecording() {
+        lock.lock()
+        isActive = false
+        isPaused = false
+        lock.unlock()
+
+        videoQueue.async { [weak self] in
+            self?.cleanupWriter(deleteFile: true)
+        }
+    }
+
+    /// Non-blocking frame handoff from `/dev/mtkcam0` stream loop; skips frame if encoder is busy.
+    func enqueueFrame(cg: CGImage, zoom: CGFloat, aspect: CameraAspectRatio) {
+        lock.lock()
+        guard isActive, !isPaused, !isEncodingFrame else {
+            lock.unlock()
+            return
+        }
+        isEncodingFrame = true
+        let pausedNs = totalPausedNs
+        lock.unlock()
+
+        let captureNs = DispatchTime.now().uptimeNanoseconds
+        videoQueue.async { [weak self] in
+            defer {
+                if let self {
+                    self.lock.lock()
+                    self.isEncodingFrame = false
+                    self.lock.unlock()
+                }
+            }
+            guard let self else { return }
+            self.lock.lock()
+            let stillActive = self.isActive
+            self.lock.unlock()
+            guard stillActive else { return }
+
+            self.appendFrameOnQueue(cg: cg, zoom: zoom, aspect: aspect, captureNs: captureNs, pausedNs: pausedNs)
+        }
+    }
+
+    func finishRecording(fallbackFrame: CGImage?, zoom: CGFloat, aspect: CameraAspectRatio) async -> FinishResult? {
+        lock.lock()
+        isActive = false
+        let pausedNs = totalPausedNs
+        lock.unlock()
+
+        return await withCheckedContinuation { cont in
+            videoQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(returning: nil)
+                    return
+                }
+
+                // If user tapped stop very quickly before any frame arrived, write 2 frames from fallback
+                if self.framesWritten == 0, let fb = fallbackFrame {
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    self.appendFrameOnQueue(cg: fb, zoom: zoom, aspect: aspect, captureNs: t0, pausedNs: pausedNs)
+                    self.appendFrameOnQueue(cg: fb, zoom: zoom, aspect: aspect, captureNs: t0 + 100_000_000, pausedNs: pausedNs)
+                }
+
+                guard let writer = self.writer,
+                      let input = self.videoInput,
+                      let url = self.outputURL,
+                      self.framesWritten > 0 else {
+                    self.cleanupWriter(deleteFile: true)
+                    cont.resume(returning: nil)
+                    return
+                }
+
+                let codecLabel = self.usingH264 ? "H.264" : "MOV"
+                let count = self.framesWritten
+                let thumb = self.firstThumbnail
+
+                if writer.status == .writing {
+                    input.markAsFinished()
+                    writer.finishWriting { [weak self] in
+                        let ok = (writer.status == .completed)
+                        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                        self?.videoQueue.async {
+                            self?.writer = nil
+                            self?.videoInput = nil
+                            self?.adaptor = nil
+                            self?.outputURL = nil
+                        }
+                        if ok && fileSize > 0 {
+                            cont.resume(returning: FinishResult(
+                                url: url,
+                                codecLabel: codecLabel,
+                                frameCount: count,
+                                thumbnail: thumb
+                            ))
+                        } else {
+                            try? FileManager.default.removeItem(at: url)
+                            cont.resume(returning: nil)
+                        }
+                    }
+                } else {
+                    self.cleanupWriter(deleteFile: true)
+                    cont.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    // MARK: - Private Encoding Helpers (videoQueue only)
+
+    private func appendFrameOnQueue(
+        cg: CGImage,
+        zoom: CGFloat,
+        aspect: CameraAspectRatio,
+        captureNs: UInt64,
+        pausedNs: UInt64
+    ) {
+        if writer == nil {
+            let dims = Self.computeOutputSize(from: cg, aspect: aspect)
+            let canH264: Bool
+            if let cached = cachedH264Available {
+                canH264 = cached
+            } else {
+                let probed = Self.probeH264Encoder(width: dims.width, height: dims.height)
+                cachedH264Available = probed
+                canH264 = probed
+            }
+
+            if !setupWriter(width: dims.width, height: dims.height, useH264: canH264) {
+                // Immediate fallback to Motion-JPEG QuickTime MOV if H.264 writer init failed
+                if canH264 {
+                    cachedH264Available = false
+                    guard setupWriter(width: dims.width, height: dims.height, useH264: false) else { return }
+                } else {
+                    return
+                }
+            }
+            startWallNs = captureNs
+            lastPTS = .invalid
+        }
+
+        guard let writer, let input = videoInput, let adaptor else { return }
+        if writer.status == .failed {
+            // Self-healing runtime fallback: if H.264 failed on the first frame (e.g. missing AppleAVE on HakiOS),
+            // cleanly switch to Motion-JPEG MOV so recording succeeds without losing the clip.
+            if usingH264 && framesWritten == 0 {
+                cachedH264Available = false
+                let w = videoWidth
+                let h = videoHeight
+                cleanupWriter(deleteFile: true)
+                if setupWriter(width: w, height: h, useH264: false) {
+                    startWallNs = captureNs
+                    lastPTS = .invalid
+                    appendFrameOnQueue(cg: cg, zoom: zoom, aspect: aspect, captureNs: captureNs, pausedNs: pausedNs)
+                }
+            }
+            return
+        }
+        guard writer.status == .writing, input.isReadyForMoreMediaData else { return }
+
+        guard let cropped = Self.cropForVideo(cg, targetWidth: videoWidth, targetHeight: videoHeight, zoom: zoom),
+              let pb = makePixelBuffer(from: cropped, adaptor: adaptor) else {
+            return
+        }
+
+        let elapsedNs: UInt64 = (captureNs > startWallNs + pausedNs) ? (captureNs - startWallNs - pausedNs) : 0
+        var pts = CMTime(value: Int64((elapsedNs * 600) / 1_000_000_000), timescale: 600)
+        if lastPTS.isValid && pts <= lastPTS {
+            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 600))
+        }
+
+        if adaptor.append(pb, withPresentationTime: pts) {
+            if firstThumbnail == nil {
+                firstThumbnail = cropped
+            }
+            lastPTS = pts
+            framesWritten += 1
+        } else if usingH264 && framesWritten == 0 {
+            cachedH264Available = false
+            let w = videoWidth
+            let h = videoHeight
+            cleanupWriter(deleteFile: true)
+            if setupWriter(width: w, height: h, useH264: false) {
+                startWallNs = captureNs
+                lastPTS = .invalid
+                appendFrameOnQueue(cg: cg, zoom: zoom, aspect: aspect, captureNs: captureNs, pausedNs: pausedNs)
+            }
+        }
+    }
+
+    private func setupWriter(width: Int, height: Int, useH264: Bool) -> Bool {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("MiuiCam", isDirectory: true)
+            ?? URL(fileURLWithPath: "/private/var/tmp/MiuiCam", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let ms = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let ext = useH264 ? "mp4" : "mov"
+        let url = dir.appendingPathComponent("VID_\(ms).\(ext)")
+        try? FileManager.default.removeItem(at: url)
+
+        let fileType: AVFileType = useH264 ? .mp4 : .mov
+        guard let newWriter = try? AVAssetWriter(outputURL: url, fileType: fileType) else {
+            return false
+        }
+
+        let videoSettings: [String: Any]
+        if useH264 {
+            videoSettings = [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: targetBitrate,
+                    AVVideoExpectedSourceFrameRateKey: 30,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel
+                ]
+            ]
+        } else {
+            // Pure CPU ImageIO Motion-JPEG in QuickTime MOV — universally playable in iOS Photos & AVPlayer
+            videoSettings = [
+                AVVideoCodecKey: AVVideoCodecType.jpeg,
+                AVVideoWidthKey: width,
+                AVVideoHeightKey: height,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoQualityKey: 0.80
+                ]
+            ]
+        }
+
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        input.expectsMediaDataInRealTime = true
+        guard newWriter.canAdd(input) else {
+            return false
+        }
+        newWriter.add(input)
+
+        let pixelAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        let newAdaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: pixelAttrs
+        )
+
+        guard newWriter.startWriting(), newWriter.status == .writing else {
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        newWriter.startSession(atSourceTime: .zero)
+
+        self.writer = newWriter
+        self.videoInput = input
+        self.adaptor = newAdaptor
+        self.outputURL = url
+        self.usingH264 = useH264
+        self.videoWidth = width
+        self.videoHeight = height
+        return true
+    }
+
+    private func cleanupWriter(deleteFile: Bool) {
+        if let w = writer, w.status == .writing {
+            w.cancelWriting()
+        }
+        if deleteFile, let url = outputURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        writer = nil
+        videoInput = nil
+        adaptor = nil
+        outputURL = nil
+        framesWritten = 0
+    }
+
+    private func makePixelBuffer(from cg: CGImage, adaptor: AVAssetWriterInputPixelBufferAdaptor) -> CVPixelBuffer? {
+        var pbOpt: CVPixelBuffer?
+        if let pool = adaptor.pixelBufferPool {
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOpt)
+        }
+        if pbOpt == nil {
+            let attrs: [String: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey as String: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            ]
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                videoWidth,
+                videoHeight,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pbOpt
+            )
+        }
+        guard let pb = pbOpt else { return nil }
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+
+        guard let baseAddr = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        guard let ctx = CGContext(
+            data: baseAddr,
+            width: videoWidth,
+            height: videoHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: videoWidth, height: videoHeight))
+        return pb
+    }
+
+    private static func computeOutputSize(from cg: CGImage, aspect: CameraAspectRatio) -> (width: Int, height: Int) {
+        var cw = CGFloat(cg.width)
+        var ch = CGFloat(cg.height)
+        if let ratio = aspect.portraitHeightToWidth {
+            if ch / cw > ratio {
+                ch = cw * ratio
+            } else {
+                cw = ch / ratio
+            }
+        }
+        let w = max(64, Int(cw) & ~1)
+        let h = max(64, Int(ch) & ~1)
+        return (w, h)
+    }
+
+    private static func cropForVideo(_ cg: CGImage, targetWidth: Int, targetHeight: Int, zoom: CGFloat) -> CGImage? {
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        let targetRatio = CGFloat(targetHeight) / max(1.0, CGFloat(targetWidth))
+        var baseW = w
+        var baseH = h
+        if baseH / baseW > targetRatio {
+            baseH = baseW * targetRatio
+        } else {
+            baseW = baseH / targetRatio
+        }
+        let z = max(1.0, min(20.0, zoom))
+        let cw = max(16.0, baseW / z)
+        let ch = max(16.0, baseH / z)
+        let rect = CGRect(
+            x: floor((w - cw) * 0.5),
+            y: floor((h - ch) * 0.5),
+            width: min(w, ceil(cw)),
+            height: min(h, ceil(ch))
+        )
+        return cg.cropping(to: rect) ?? cg
+    }
+
+    private static func probeH264Encoder(width: Int, height: Int) -> Bool {
+        let w = max(64, width & ~1)
+        let h = max(64, height & ~1)
+        var session: VTCompressionSession?
+        let st = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(w),
+            height: Int32(h),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &session
+        )
+        guard st == noErr, let s = session else { return false }
+        defer { VTCompressionSessionInvalidate(s) }
+        guard VTCompressionSessionPrepareToEncodeFrames(s) == noErr else { return false }
+
+        var pb: CVPixelBuffer?
+        let pbSt = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            w,
+            h,
+            kCVPixelFormatType_32BGRA,
+            nil,
+            &pb
+        )
+        guard pbSt == kCVReturnSuccess, let testPB = pb else { return false }
+
+        var encodedOK = false
+        let encSt = VTCompressionSessionEncodeFrameWithOutputHandler(
+            s,
+            imageBuffer: testPB,
+            presentationTimeStamp: .zero,
+            duration: CMTime(value: 1, timescale: 30),
+            frameProperties: nil,
+            infoFlagsOut: nil
+        ) { status, _, sampleBuffer in
+            if status == noErr && sampleBuffer != nil {
+                encodedOK = true
+            }
+        }
+        guard encSt == noErr else { return false }
+        let compSt = VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
+        return compSt == noErr && encodedOK
+    }
 }
 
 // MARK: - Per-lens sensor orientation mapping (tanzanite physical mounting)
@@ -517,6 +1060,10 @@ private final class StreamWorkerState: @unchecked Sendable {
         let running: Bool
         let mode: Int32
         let orientation: LensSensorOrientation
+        let zoom: CGFloat
+        let aspectRatio: CameraAspectRatio
+        let isRecording: Bool
+        let isRecordingPaused: Bool
         let evBias: Double
         let manualISO: Int?
         let manualShutterUs: Int?
@@ -530,6 +1077,10 @@ private final class StreamWorkerState: @unchecked Sendable {
     private var running: Bool = false
     private var mode: Int32 = 4
     private var orientation: LensSensorOrientation = .rearMain90CW
+    private var zoom: CGFloat = 1.0
+    private var aspectRatio: CameraAspectRatio = .fourByThree
+    private var isRecording: Bool = false
+    private var isRecordingPaused: Bool = false
     private var evBias: Double = 0.0
     private var manualISO: Int? = nil
     private var manualShutterUs: Int? = nil
@@ -552,6 +1103,31 @@ private final class StreamWorkerState: @unchecked Sendable {
         mode = m
         orientation = o
         focusPoint = CGPoint(x: 0.5, y: 0.5)
+        lock.unlock()
+    }
+
+    func setZoom(_ z: CGFloat) {
+        lock.lock()
+        zoom = z
+        lock.unlock()
+    }
+
+    func setAspectRatio(_ ratio: CameraAspectRatio) {
+        lock.lock()
+        aspectRatio = ratio
+        lock.unlock()
+    }
+
+    func setRecording(_ rec: Bool, paused: Bool) {
+        lock.lock()
+        isRecording = rec
+        isRecordingPaused = paused
+        lock.unlock()
+    }
+
+    func setRecordingPaused(_ paused: Bool) {
+        lock.lock()
+        isRecordingPaused = paused
         lock.unlock()
     }
 
@@ -583,6 +1159,10 @@ private final class StreamWorkerState: @unchecked Sendable {
             running: running,
             mode: mode,
             orientation: orientation,
+            zoom: zoom,
+            aspectRatio: aspectRatio,
+            isRecording: isRecording,
+            isRecordingPaused: isRecordingPaused,
             evBias: evBias,
             manualISO: manualISO,
             manualShutterUs: manualShutterUs,
