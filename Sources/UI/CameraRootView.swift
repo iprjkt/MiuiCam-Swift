@@ -311,10 +311,13 @@ public struct CameraRootView: View {
     // MARK: - HyperOS EV Tick Ruler (Screenshot 5) & Filter Strip (Screenshots 3 & 4)
 
     private var evRulerBottomTray: some View {
-        HStack(spacing: 12) {
+        let evNorm = (state.proParams.exposureBiasEV + 2.0) / 4.0 // 0.0 (-2.0EV) .. 1.0 (+2.0EV)
+        return HStack(spacing: 12) {
             Button(action: {
                 state.hapticLight()
-                state.updateProParameters { $0.exposureBiasEV = 0.0 }
+                withAnimation(DesignTokens.Motion.controlToggle) {
+                    state.updateProParameters { $0.exposureBiasEV = 0.0 }
+                }
             }) {
                 ZStack {
                     Circle()
@@ -326,10 +329,11 @@ public struct CameraRootView: View {
             .buttonStyle(.plain)
 
             VStack(spacing: 6) {
+                // Crisp full-opacity active EV readout centered above the amber indicator
                 HStack {
                     Text("-2.0")
                         .font(DesignTokens.Typography.miSans(size: 11, weight: .medium, monospacedDigits: true))
-                        .foregroundColor(DesignTokens.Colors.textSecondary)
+                        .foregroundColor(DesignTokens.Colors.textSecondary.opacity(0.75))
                     Spacer()
                     Text(abs(state.proParams.exposureBiasEV) < 0.05 ? "0" : String(format: "%+.1f", state.proParams.exposureBiasEV))
                         .font(DesignTokens.Typography.miSans(size: 14, weight: .semibold, monospacedDigits: true))
@@ -337,33 +341,59 @@ public struct CameraRootView: View {
                     Spacer()
                     Text("+2.0")
                         .font(DesignTokens.Typography.miSans(size: 11, weight: .medium, monospacedDigits: true))
-                        .foregroundColor(DesignTokens.Colors.textSecondary)
+                        .foregroundColor(DesignTokens.Colors.textSecondary.opacity(0.75))
                 }
 
-                // Tick ruler + smooth drag scrubber (-2.0 .. +2.0 EV)
-                ZStack {
-                    HStack(spacing: 0) {
-                        ForEach(0..<25, id: \.self) { i in
-                            let isCenter = (i == 12)
-                            Rectangle()
-                                .fill(isCenter ? DesignTokens.Colors.accentActive : DesignTokens.Colors.textPrimary.opacity(i % 4 == 0 ? 0.85 : 0.42))
-                                .frame(width: isCenter ? 2.0 : 1.2, height: isCenter ? 22 : (i % 4 == 0 ? 14 : 10))
-                            if i < 24 { Spacer(minLength: 0) }
-                        }
-                    }
-
-                    Slider(
-                        value: Binding(
-                            get: { state.proParams.exposureBiasEV },
-                            set: { v in
-                                let q = (v * 3.0).rounded() / 3.0
-                                state.updateProParameters { $0.exposureBiasEV = q }
+                // EV Tick Ruler with smooth edge-fade mask; center amber needle stays crisp at full opacity
+                GeometryReader { geo in
+                    let shift = (0.5 - CGFloat(evNorm)) * (geo.size.width * 0.55)
+                    ZStack {
+                        // White tick marks with horizontal edge-fade gradient mask
+                        HStack(spacing: 0) {
+                            ForEach(0..<37, id: \.self) { i in
+                                let isMajor = (i % 6 == 0)
+                                Rectangle()
+                                    .fill(DesignTokens.Colors.textPrimary.opacity(isMajor ? 0.88 : 0.45))
+                                    .frame(width: isMajor ? 1.4 : 1.0, height: isMajor ? 15 : 10)
+                                if i < 36 { Spacer(minLength: 0) }
                             }
-                        ),
-                        in: -2.0...2.0,
-                        step: 1.0 / 3.0
-                    )
-                    .opacity(0.02)
+                        }
+                        .frame(width: geo.size.width * 1.15)
+                        .offset(x: shift)
+                        .frame(width: geo.size.width, height: 26)
+                        .clipped()
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .black, location: 0.15),
+                                    .init(color: .black, location: 0.85),
+                                    .init(color: .clear, location: 1.0)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+
+                        // Fixed crisp center amber indicator tick (outside fade mask, 100% opacity)
+                        Capsule()
+                            .fill(DesignTokens.Colors.accentActive)
+                            .frame(width: 2.2, height: 22)
+
+                        // Invisible smooth scrub slider covering full ruler width
+                        Slider(
+                            value: Binding(
+                                get: { state.proParams.exposureBiasEV },
+                                set: { v in
+                                    let q = (v * 3.0).rounded() / 3.0
+                                    state.updateProParameters { $0.exposureBiasEV = q }
+                                }
+                            ),
+                            in: -2.0...2.0,
+                            step: 1.0 / 3.0
+                        )
+                        .opacity(0.02)
+                    }
                 }
                 .frame(height: 26)
             }

@@ -98,8 +98,8 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
         surfaceModel.statusLine = "Starting \(surfaceModel.activeSensorName)..."
 
         let mode = activeKernelMode
-        let isFront = (activeSlot == 1)
-        workerState.setRunning(true, mode: mode, isFront: isFront)
+        let orient = Self.orientation(forSlot: activeSlot)
+        workerState.setRunning(true, mode: mode, orientation: orient)
 
         streamQueue.async { [weak self] in
             self?.runStreamLoop()
@@ -109,7 +109,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     public func stopSession() {
         guard isStreaming else { return }
         isStreaming = false
-        workerState.setRunning(false, mode: 0, isFront: false)
+        workerState.setRunning(false, mode: 0, orientation: .rearMain90CW)
         Self.writeSysctlInt("kern.hakios.cam_stream", value: 0)
         Self.setTorchLevel(0)
         surfaceModel.daemonConnected = false
@@ -149,7 +149,19 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
 
         if isStreaming && changed {
             surfaceModel.statusLine = "Switching to \(newName)..."
-            workerState.setMode(newMode, isFront: newSlot == 1)
+            workerState.setMode(newMode, orientation: Self.orientation(forSlot: newSlot))
+        }
+    }
+
+    /// Per-lens physical sensor mounting orientation on tanzanite (Redmi Note 14 4G):
+    /// - slot 0 (S5KHM6 Main):  90° CW portrait, non-mirrored
+    /// - slot 3 (SC202V Macro): mounted 180° relative to main -> 270° CW portrait, non-mirrored
+    /// - slot 1 (OV20B40 Front): 270° CW + horizontal mirror (upright selfie)
+    private static func orientation(forSlot slot: Int) -> LensSensorOrientation {
+        switch slot {
+        case 1: return .frontMirrored
+        case 3: return .rearMacro180
+        default: return .rearMain90CW
         }
     }
 
@@ -338,7 +350,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
                 height: Int(hdr.height),
                 stride: Int(hdr.stride),
                 bayer: Int(hdr.bayer),
-                isFront: snap.isFront,
+                orientation: snap.orientation,
                 evBias: snap.evBias,
                 manualWBKelvin: snap.manualWBKelvin,
                 focusROI: snap.focusPoint,
@@ -487,13 +499,24 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     }
 }
 
+// MARK: - Per-lens sensor orientation mapping (tanzanite physical mounting)
+
+private enum LensSensorOrientation {
+    /// Main rear S5KHM6: 90° CW portrait, non-mirrored (`videoOrientation = .portrait`, `isVideoMirrored = false`)
+    case rearMain90CW
+    /// Macro rear SC202V: mounted 180° relative to main -> 180° correction so preview & capture are upright & non-mirrored
+    case rearMacro180
+    /// Front OV20B40: upright mirrored selfie
+    case frontMirrored
+}
+
 // MARK: - Thread-safe stream control state
 
 private final class StreamWorkerState: @unchecked Sendable {
     struct Snapshot {
         let running: Bool
         let mode: Int32
-        let isFront: Bool
+        let orientation: LensSensorOrientation
         let evBias: Double
         let manualISO: Int?
         let manualShutterUs: Int?
@@ -506,7 +529,7 @@ private final class StreamWorkerState: @unchecked Sendable {
     private let lock = NSLock()
     private var running: Bool = false
     private var mode: Int32 = 4
-    private var isFront: Bool = false
+    private var orientation: LensSensorOrientation = .rearMain90CW
     private var evBias: Double = 0.0
     private var manualISO: Int? = nil
     private var manualShutterUs: Int? = nil
@@ -515,19 +538,19 @@ private final class StreamWorkerState: @unchecked Sendable {
     private var focusPoint: CGPoint = CGPoint(x: 0.5, y: 0.5)
     private var afTriggerGen: UInt64 = 0
 
-    func setRunning(_ r: Bool, mode m: Int32, isFront f: Bool) {
+    func setRunning(_ r: Bool, mode m: Int32, orientation o: LensSensorOrientation) {
         lock.lock()
         running = r
         mode = m
-        isFront = f
+        orientation = o
         focusPoint = CGPoint(x: 0.5, y: 0.5)
         lock.unlock()
     }
 
-    func setMode(_ m: Int32, isFront f: Bool) {
+    func setMode(_ m: Int32, orientation o: LensSensorOrientation) {
         lock.lock()
         mode = m
-        isFront = f
+        orientation = o
         focusPoint = CGPoint(x: 0.5, y: 0.5)
         lock.unlock()
     }
@@ -559,7 +582,7 @@ private final class StreamWorkerState: @unchecked Sendable {
         let s = Snapshot(
             running: running,
             mode: mode,
-            isFront: isFront,
+            orientation: orientation,
             evBias: evBias,
             manualISO: manualISO,
             manualShutterUs: manualShutterUs,
@@ -867,7 +890,7 @@ private final class FastBayerISP {
         height: Int,
         stride: Int,
         bayer: Int,
-        isFront: Bool,
+        orientation: LensSensorOrientation,
         evBias: Double,
         manualWBKelvin: Int?,
         focusROI: CGPoint,
@@ -943,7 +966,11 @@ private final class FastBayerISP {
                             for hy in 0..<hh {
                                 let row0 = src.advanced(by: headerBytes + (hy * 2) * stride)
                                 let row1 = src.advanced(by: headerBytes + (hy * 2 + 1) * stride)
-                                let dx = hh - 1 - hy
+                                // Per-lens portrait destination column:
+                                // - Main rear (90° CW):  dx = hh - 1 - hy, dy = lx
+                                // - Macro rear (+180°):  dx = hy,          dy = hw - 1 - lx
+                                // - Front mirrored:      dx = hh - 1 - hy, dy = hw - 1 - lx
+                                let dx = (orientation == .rearMacro180) ? hy : (hh - 1 - hy)
                                 let inRoiX = (dx >= roiDxMin && dx <= roiDxMax)
                                 var prevColG = 0
                                 var prev2ColG = 0
@@ -992,7 +1019,7 @@ private final class FastBayerISP {
                                         }
 
                                         let lx = (gx << 1) + sub
-                                        let dy = isFront ? (hw - 1 - lx) : lx
+                                        let dy = (orientation == .rearMain90CW) ? lx : (hw - 1 - lx)
 
                                         // Filtered AWB & AE metering (1/64 subsample)
                                         if (hy & 7) == 0 && (gx & 7) == 0 && sub == 0 {
@@ -1085,34 +1112,56 @@ private final class FastBayerISP {
     }
 }
 
-private struct MtkHALPreviewView: View {
-    @ObservedObject var model: MtkPreviewSurfaceModel
+/// Smoothly interpolates `CGImage` sub-rect zoom across 60 Hz display frames via SwiftUI `Animatable`
+/// with sub-pixel fractional residual scaling (<= 1.15x) so 1x..20x zoom is butter-smooth with zero layer blowup.
+private struct SmoothZoomImageView: View, Animatable {
+    let image: CGImage
+    var zoom: CGFloat
 
-    private func croppedFrame(_ cg: CGImage, zoom: CGFloat) -> CGImage {
+    var animatableData: CGFloat {
+        get { zoom }
+        set { zoom = newValue }
+    }
+
+    private func croppedFrameWithSubScale(_ cg: CGImage, zoom: CGFloat) -> (CGImage, CGFloat) {
         let z = max(1.0, min(20.0, zoom))
-        guard z > 1.02 else { return cg }
+        guard z > 1.002 else { return (cg, 1.0) }
         let w = CGFloat(cg.width)
         let h = CGFloat(cg.height)
-        let cw = max(16.0, w / z)
-        let ch = max(16.0, h / z)
+        // Use ceiling integer crop so subScale is always >= 1.0 (smoothly zoomed in, never shrunk)
+        let cw = min(w, max(16.0, ceil(w / z)))
+        let ch = min(h, max(16.0, ceil(h / z)))
         let rect = CGRect(
-            x: (w - cw) * 0.5,
-            y: (h - ch) * 0.5,
+            x: floor((w - cw) * 0.5),
+            y: floor((h - ch) * 0.5),
             width: cw,
             height: ch
-        ).integral
-        return cg.cropping(to: rect) ?? cg
+        )
+        guard let cropped = cg.cropping(to: rect) else { return (cg, 1.0) }
+        let achievedZoom = w / CGFloat(cropped.width)
+        let residualScale = min(1.15, max(1.0, z / max(1.0, achievedZoom)))
+        return (cropped, residualScale)
     }
+
+    var body: some View {
+        let (displayCG, subScale) = croppedFrameWithSubScale(image, zoom: zoom)
+        Image(decorative: displayCG, scale: 1.0)
+            .resizable()
+            .scaledToFill()
+            .scaleEffect(subScale)
+            .clipped()
+    }
+}
+
+private struct MtkHALPreviewView: View {
+    @ObservedObject var model: MtkPreviewSurfaceModel
 
     var body: some View {
         ZStack {
             CamTheme.canvasBlack
             if let cg = model.currentFrame {
-                let displayCG = croppedFrame(cg, zoom: model.zoomScale)
-                Image(decorative: displayCG, scale: 1.0)
-                    .resizable()
-                    .scaledToFill()
-                    .clipped()
+                SmoothZoomImageView(image: cg, zoom: model.zoomScale)
+                    .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.90), value: model.zoomScale)
             } else {
                 VStack(spacing: 6) {
                     CamVectorIcon(DesignTokens.Icons.modePhoto, size: 32, color: DesignTokens.Colors.accentYellow)

@@ -187,7 +187,7 @@ public enum DesignTokens {
     // MARK: - Motion / HyperOS Spring & Transition Curves
 
     public enum Motion {
-        public static let zoomSnap: Animation = .spring(response: 0.160, dampingFraction: 0.88)
+        public static let zoomSnap: Animation = .spring(response: 0.260, dampingFraction: 0.88)
         public static let shutterPress: Animation = .spring(response: 0.200, dampingFraction: 0.72)
         public static let shutterColorMorph: Animation = .easeInOut(duration: 0.25)
         public static let aspectRatioMorph: Animation = .spring(response: 0.35, dampingFraction: 0.85)

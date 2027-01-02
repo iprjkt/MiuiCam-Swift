@@ -5,7 +5,7 @@ import UIKit
 /// - Frosted dark glass pill (`HyperOSGlassSurface` respecting `enableLiveBlur`)
 /// - Active value in amber `#FFC107` with `×`, subtle dark circular fill, ZERO outline border
 /// - Inactive values in crisp white `#FFFFFF` without `×`
-/// - Tap preset for immediate spring zoom; long-press (0.2s) + horizontal drag expands full-width `ZoomArcDial`
+/// - Tap preset for smooth spring zoom; long-press (0.2s) + horizontal drag expands full-width `ZoomArcDial`
 public struct ZoomSelector: View {
     @ObservedObject var state: CameraState
     @Namespace private var zoomNS
@@ -141,13 +141,12 @@ public struct ZoomSelector: View {
     }
 }
 
-/// Full-Width Semi-Circular HyperOS Zoom Arc Dial matching authentic HyperOS screenshot:
-/// - Full screen width via `GeometryReader`, height `176pt` (`160..190pt`), circle radius `248pt`
-///   centered below bottom edge so the upper ~120° arc renders cleanly without clipping
-/// - Frosted dark glass arc (`HyperOSGlassSurface` behind `enableLiveBlur`) + subtle outer white rim
-/// - Pure SwiftUI `ZStack` rotated ticks (ZERO `Canvas`, 100% crash-free on HakiOS)
-/// - Top-center amber vertical tick, `{currentZoom}×`, and equivalent focal length (`24mm`..`480mm`)
-/// - Logarithmic major & minor ticks up to **20×** (Photo) / **6×** (Video)
+/// Full-Width Semi-Circular HyperOS Zoom Arc Dial:
+/// - Full screen width via `GeometryReader`, height `176pt`, circle radius `248pt`
+/// - Exact shared angle mapping for major ticks & polar-positioned upright numeric labels
+/// - Automatically hides/fades any rotating scale label near the active zoom (`abs(val - current) < 0.25`
+///   or angular distance `< 12°` from top center) so it NEVER overlaps the fixed amber active label (`1×` / `24mm`)
+/// - Pure SwiftUI `ZStack` (ZERO `Canvas`, 100% crash-free on HakiOS)
 public struct ZoomArcDial: View {
     @ObservedObject var state: CameraState
     @State private var dragStartZoom: CGFloat? = nil
@@ -159,7 +158,17 @@ public struct ZoomArcDial: View {
 
     private let dialHeight: CGFloat = 176
     private let arcRadius: CGFloat = 248
+    private let labelInset: CGFloat = 42
     private let maxHalfAngleDeg: Double = 58.0
+
+    /// Single source of truth for mapping any zoom value -> angle in degrees relative to top center (0°).
+    private func angleDegrees(forZoom value: CGFloat, minZ: CGFloat, maxZ: CGFloat, curNorm: Double) -> Double {
+        let logMin = log(Double(minZ))
+        let logMax = log(Double(maxZ))
+        let clampedVal = Double(max(minZ, min(maxZ, value)))
+        let norm = (log(clampedVal) - logMin) / max(0.001, logMax - logMin)
+        return (norm - curNorm) * (maxHalfAngleDeg * 2.0)
+    }
 
     public var body: some View {
         let minZ = max(1.0, state.capabilities.minZoom)
@@ -171,9 +180,10 @@ public struct ZoomArcDial: View {
 
         GeometryReader { geo in
             let fullWidth = geo.size.width
+            let arcCenter = CGPoint(x: fullWidth * 0.5, y: arcRadius + 16)
 
             ZStack(alignment: .top) {
-                // Large circular arc centered below bottom edge -> shows crisp upper ~120° dome
+                // Semi-circular frosted arc + radial ticks
                 ZStack {
                     HyperOSGlassSurface(
                         shape: Circle(),
@@ -206,31 +216,53 @@ public struct ZoomArcDial: View {
                         }
                     }
 
-                    // Major radial ticks + white numeric labels
+                    // Major radial ticks using the exact same angle-mapping function as labels
                     ForEach(majors, id: \.self) { mark in
-                        let norm = (log(Double(mark)) - logMin) / max(0.001, logMax - logMin)
-                        let deg = (norm - curNorm) * (maxHalfAngleDeg * 2.0)
+                        let deg = angleDegrees(forZoom: mark, minZ: minZ, maxZ: maxZ, curNorm: curNorm)
                         if abs(deg) <= 54.0 {
                             let fade = max(0.25, 1.0 - abs(deg) / 58.0)
-                            VStack(spacing: 6) {
+                            VStack {
                                 Rectangle()
                                     .fill(DesignTokens.Colors.textPrimary.opacity(fade))
                                     .frame(width: 1.8, height: 18)
                                     .padding(.top, 8)
-                                Text("\(Int(mark))")
-                                    .font(DesignTokens.Typography.miSans(size: 12, weight: .semibold, monospacedDigits: true))
-                                    .foregroundColor(DesignTokens.Colors.textPrimary.opacity(fade))
                                 Spacer()
                             }
-                            .frame(width: 34, height: arcRadius * 2)
+                            .frame(width: 14, height: arcRadius * 2)
                             .rotationEffect(.degrees(deg))
                         }
                     }
                 }
                 .frame(width: arcRadius * 2, height: arcRadius * 2)
-                .position(x: fullWidth * 0.5, y: arcRadius + 16)
+                .position(arcCenter)
 
-                // Fixed top-center amber indicator needle + live zoom + equivalent focal length (24mm base)
+                // Upright polar-positioned numeric labels (exact shared angle, hidden near active top center)
+                ForEach(majors, id: \.self) { mark in
+                    let deg = angleDegrees(forZoom: mark, minZ: minZ, maxZ: maxZ, curNorm: curNorm)
+                    let angDist = abs(deg)
+                    let valDist = abs(mark - state.zoomFactor)
+                    let edgeFade = max(0.0, min(1.0, 1.0 - angDist / 56.0))
+                    // Hide completely if close to active zoom (< 0.25) or within 12° of top center; smooth ramp 12°..18°
+                    let centerClearance: Double = (valDist < 0.25 || angDist < 12.0)
+                        ? 0.0
+                        : min(1.0, (angDist - 12.0) / 6.0)
+                    let finalOpacity = edgeFade * centerClearance
+
+                    if angDist <= 54.0 && finalOpacity > 0.01 {
+                        let rad = (deg - 90.0) * Double.pi / 180.0
+                        let rLabel = arcRadius - labelInset
+                        let lx = arcCenter.x + CGFloat(cos(rad)) * rLabel
+                        let ly = arcCenter.y + CGFloat(sin(rad)) * rLabel
+
+                        Text("\(Int(mark))")
+                            .font(DesignTokens.Typography.miSans(size: 12, weight: .semibold, monospacedDigits: true))
+                            .foregroundColor(DesignTokens.Colors.textPrimary.opacity(finalOpacity))
+                            .multilineTextAlignment(.center)
+                            .position(x: lx, y: ly)
+                    }
+                }
+
+                // Fixed top-center amber indicator needle + crisp active readout (`1×` + `24mm`)
                 VStack(spacing: 3) {
                     Capsule()
                         .fill(DesignTokens.Colors.accentActive)
@@ -260,7 +292,6 @@ public struct ZoomArcDial: View {
                         }
                         let base = dragStartZoom ?? state.zoomFactor
                         let startLog = log(Double(max(minZ, base)))
-                        // Dragging left increases zoom (dial rotates counter-clockwise under amber needle)
                         let deltaLog = Double(-value.translation.width / 230.0) * (logMax - logMin)
                         let nextZoom = CGFloat(exp(min(logMax, max(logMin, startLog + deltaLog))))
                         state.setZoom(nextZoom)
