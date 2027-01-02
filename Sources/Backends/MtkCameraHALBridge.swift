@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import Darwin
 import Foundation
+import ImageIO
 import Photos
 import SwiftUI
 import UIKit
@@ -153,7 +154,8 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
         lastAspectRatio = aspectRatio
         surfaceModel.activeSensorName = newName
         workerState.setAspectRatio(aspectRatio)
-        _ = (mode, videoQuality)
+        workerState.setVideoMode(mode.isVideoMode)
+        _ = videoQuality
 
         if isStreaming && changed {
             surfaceModel.statusLine = "Switching to \(newName)..."
@@ -235,7 +237,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
     }
 
     public func startVideoRecording(quality: VideoQualityPreset) {
-        videoRecorder.beginRecording(aspectRatio: lastAspectRatio, quality: quality)
+        videoRecorder.beginRecording(aspectRatio: lastAspectRatio, quality: quality, initialZoom: lastZoom)
         workerState.setRecording(true, paused: false)
     }
 
@@ -342,7 +344,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
                 continue
             }
             if probeHdr.sequence == lastSeq {
-                usleep(8_000)
+                usleep(2_000)
                 continue
             }
 
@@ -422,7 +424,12 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
                     let lines = max(16, min(6200, manualExpUs / 16))
                     Self.writeSysctlInt("kern.hakios.cam_exposure", value: Int32(lines))
                 } else {
-                    isp.stepAutoExposure(meanLuma: res.meanLuma, evBias: snap.evBias, mode: currentMode)
+                    isp.stepAutoExposure(
+                        meanLuma: res.meanLuma,
+                        evBias: snap.evBias,
+                        mode: currentMode,
+                        preferFastShutter: snap.isVideoMode || snap.isRecording
+                    )
                 }
             }
 
@@ -600,22 +607,27 @@ private final class MtkVideoRecorder: @unchecked Sendable {
     private var outputURL: URL?
     private var ftypByteLength: UInt64 = 0
     private var mdatPayloadBytes: UInt64 = 0
+    private var writeBuffer = Data()
     private var videoWidth: Int = 0
     private var videoHeight: Int = 0
-    private var jpegQuality: CGFloat = 0.78
+    private var reusableCtx: CGContext?
+    private var jpegQuality: CGFloat = 0.62
     private var startWallNs: UInt64 = 0
+    private var lastFrameWallNs: UInt64 = 0
+    private var smoothedZoom: CGFloat = 1.0
     private var frameOffsets: [UInt64] = []
     private var frameSizes: [UInt32] = []
     private var frameTimes600: [UInt32] = []
     private var firstThumbnail: CGImage?
 
-    func beginRecording(aspectRatio: CameraAspectRatio, quality: VideoQualityPreset) {
+    func beginRecording(aspectRatio: CameraAspectRatio, quality: VideoQualityPreset, initialZoom: CGFloat) {
         let q: CGFloat
         switch quality {
-        case .hd720p30: q = 0.72
-        case .fhd1080p30: q = 0.78
-        case .fhd1080p60: q = 0.82
+        case .hd720p30: q = 0.56
+        case .fhd1080p30: q = 0.62
+        case .fhd1080p60: q = 0.66
         }
+        let z0 = max(1.0, min(20.0, initialZoom))
         _ = aspectRatio
 
         lock.lock()
@@ -631,11 +643,14 @@ private final class MtkVideoRecorder: @unchecked Sendable {
             self.cleanupFile(deleteFile: true)
             self.jpegQuality = q
             self.startWallNs = 0
+            self.lastFrameWallNs = 0
+            self.smoothedZoom = z0
+            self.writeBuffer.removeAll(keepingCapacity: true)
             self.frameOffsets.removeAll(keepingCapacity: true)
             self.frameSizes.removeAll(keepingCapacity: true)
             self.frameTimes600.removeAll(keepingCapacity: true)
             self.firstThumbnail = nil
-            MtkCameraHALBridge.appendVideoDebugLog("beginRecording quality=\(quality.rawValue)")
+            MtkCameraHALBridge.appendVideoDebugLog("beginRecording quality=\(quality.rawValue) q=\(q) z0=\(z0)")
         }
     }
 
@@ -735,6 +750,12 @@ private final class MtkVideoRecorder: @unchecked Sendable {
                 let thumb = self.firstThumbnail
 
                 do {
+                    // Flush any buffered JPEG frame data before patching headers
+                    if !self.writeBuffer.isEmpty {
+                        try fh.write(contentsOf: self.writeBuffer)
+                        self.writeBuffer.removeAll(keepingCapacity: true)
+                    }
+
                     // 1. Patch `wide` + `mdat` header (32-bit standard or 64-bit extended if >= 4 GiB)
                     let mdatSize32 = 8 &+ self.mdatPayloadBytes
                     if mdatSize32 < 0xFFFF_FF00 {
@@ -801,25 +822,45 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         captureNs: UInt64,
         pausedNs: UInt64
     ) {
+        let clampedTargetZoom = max(1.0, min(20.0, zoom))
         if fileHandle == nil {
             let dims = Self.computeOutputSize(from: cg, aspect: aspect)
             guard openOutputFile(width: dims.width, height: dims.height) else { return }
             startWallNs = captureNs
+            lastFrameWallNs = captureNs
+            smoothedZoom = clampedTargetZoom
+        } else {
+            // Smooth logarithmic zoom glide matching preview's interactiveSpring(response: 0.22)
+            let dtSec = (captureNs > lastFrameWallNs)
+                ? min(0.15, max(0.005, Double(captureNs - lastFrameWallNs) / 1_000_000_000.0))
+                : (1.0 / 30.0)
+            lastFrameWallNs = captureNs
+            let tau = 0.085
+            let alpha = 1.0 - exp(-dtSec / tau)
+            let logCur = log(Double(max(1.0, smoothedZoom)))
+            let logTgt = log(Double(clampedTargetZoom))
+            let logNext = logCur + (logTgt - logCur) * alpha
+            smoothedZoom = abs(logTgt - logNext) < 0.0015 ? clampedTargetZoom : CGFloat(exp(logNext))
         }
 
         guard let fh = fileHandle else { return }
-        guard let rendered = Self.renderVideoFrame(cg, targetWidth: videoWidth, targetHeight: videoHeight, zoom: zoom),
-              let jpegData = UIImage(cgImage: rendered).jpegData(compressionQuality: jpegQuality),
+        guard let rendered = renderVideoFrame(cg, zoom: smoothedZoom),
+              let jpegData = Self.encodeJPEG(rendered, quality: jpegQuality),
               !jpegData.isEmpty else {
             return
         }
 
         let offset = ftypByteLength + 16 + mdatPayloadBytes
-        do {
-            try fh.write(contentsOf: jpegData)
-        } catch {
-            MtkCameraHALBridge.appendVideoDebugLog("write frame error: \(error.localizedDescription)")
-            return
+        writeBuffer.append(jpegData)
+        if writeBuffer.count >= 262_144 {
+            do {
+                try fh.write(contentsOf: writeBuffer)
+                writeBuffer.removeAll(keepingCapacity: true)
+            } catch {
+                writeBuffer.removeLast(min(jpegData.count, writeBuffer.count))
+                MtkCameraHALBridge.appendVideoDebugLog("write frame error: \(error.localizedDescription)")
+                return
+            }
         }
 
         let elapsedNs: UInt64 = (captureNs > startWallNs + pausedNs) ? (captureNs - startWallNs - pausedNs) : 0
@@ -883,6 +924,18 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         self.mdatPayloadBytes = 0
         self.videoWidth = width
         self.videoHeight = height
+        self.reusableCtx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        )
+        self.reusableCtx?.interpolationQuality = .high
+        self.writeBuffer.removeAll(keepingCapacity: true)
+        self.writeBuffer.reserveCapacity(327_680)
         return true
     }
 
@@ -895,17 +948,29 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         }
         fileHandle = nil
         outputURL = nil
+        reusableCtx = nil
+        writeBuffer.removeAll(keepingCapacity: true)
         mdatPayloadBytes = 0
         frameOffsets.removeAll(keepingCapacity: true)
         frameSizes.removeAll(keepingCapacity: true)
         frameTimes600.removeAll(keepingCapacity: true)
     }
 
-    /// Crops to active video aspect + live zoom and renders into exact constant `(targetWidth, targetHeight)`.
-    private static func renderVideoFrame(_ cg: CGImage, targetWidth: Int, targetHeight: Int, zoom: CGFloat) -> CGImage? {
+    /// Renders `cg` into constant `(videoWidth, videoHeight)` using exact floating-point sub-pixel transform
+    /// (zero integer pixel-snap jitter during smooth zoom glides).
+    private func renderVideoFrame(_ cg: CGImage, zoom: CGFloat) -> CGImage? {
         let w = CGFloat(cg.width)
         let h = CGFloat(cg.height)
-        let targetRatio = CGFloat(targetHeight) / max(1.0, CGFloat(targetWidth))
+        let tw = CGFloat(videoWidth)
+        let th = CGFloat(videoHeight)
+        let z = max(1.0, min(20.0, zoom))
+
+        // Fast zero-copy path when 1.0x and dimensions already match exactly
+        if z <= 1.001 && cg.width == videoWidth && cg.height == videoHeight {
+            return cg
+        }
+
+        let targetRatio = th / max(1.0, tw)
         var baseW = w
         var baseH = h
         if baseH / baseW > targetRatio {
@@ -913,37 +978,37 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         } else {
             baseW = baseH / targetRatio
         }
-        let z = max(1.0, min(20.0, zoom))
         let cw = max(16.0, baseW / z)
         let ch = max(16.0, baseH / z)
-        let rect = CGRect(
-            x: floor((w - cw) * 0.5),
-            y: floor((h - ch) * 0.5),
-            width: min(w, ceil(cw)),
-            height: min(h, ceil(ch))
+        let cropX = (w - cw) * 0.5
+        let cropY = (h - ch) * 0.5
+
+        guard let ctx = reusableCtx else { return cg }
+        let sx = tw / cw
+        let sy = th / ch
+        let drawRect = CGRect(
+            x: -cropX * sx,
+            y: -cropY * sy,
+            width: w * sx,
+            height: h * sy
         )
-        let cropped = cg.cropping(to: rect) ?? cg
+        ctx.draw(cg, in: drawRect)
+        return ctx.makeImage() ?? cg
+    }
 
-        // Fast path if dimensions already match target exactly
-        if cropped.width == targetWidth && cropped.height == targetHeight {
-            return cropped
+    private static func encodeJPEG(_ cg: CGImage, quality: CGFloat) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else {
+            return UIImage(cgImage: cg).jpegData(compressionQuality: quality)
         }
-
-        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
-        guard let ctx = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: targetWidth * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bitmapInfo
-        ) else {
-            return cropped
+        let opts: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        CGImageDestinationAddImage(dest, cg, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            return UIImage(cgImage: cg).jpegData(compressionQuality: quality)
         }
-        ctx.interpolationQuality = .medium
-        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        return ctx.makeImage() ?? cropped
+        return data as Data
     }
 
     private static func computeOutputSize(from cg: CGImage, aspect: CameraAspectRatio) -> (width: Int, height: Int) {
@@ -973,21 +1038,27 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         let timescale: UInt32 = 600
         let count = sizes.count
 
-        // Compute per-frame durations in 600 Hz ticks from real capture timestamps
+        // Quantize per-frame durations onto a clean 30 FPS (20-tick @ 600 Hz) grid with zero cumulative drift
+        // so QuickTime / Apple Photos reports 30 fps (not 600 fps VFR) and paces frames smoothly without tearing.
+        let frameQuantum: UInt32 = 20 // 20 / 600 = 33.33 ms (exact 30 FPS grid)
         var durations: [UInt32] = []
         durations.reserveCapacity(count)
         if count == 1 {
-            durations.append(30) // 50ms fallback
+            durations.append(frameQuantum)
         } else {
+            var qCursor: UInt32 = 0
             var sumDur: UInt64 = 0
             for i in 0..<(count - 1) {
-                let dt = times600[i + 1] > times600[i] ? (times600[i + 1] - times600[i]) : 1
-                let clamped = max(1, min(600, dt))
-                durations.append(clamped)
-                sumDur += UInt64(clamped)
+                let targetEnd = times600[i + 1]
+                let rawSteps = Int64(targetEnd) - Int64(qCursor)
+                let steps = max(1, (rawSteps + Int64(frameQuantum / 2)) / Int64(frameQuantum))
+                let dur = UInt32(min(30, steps)) * frameQuantum
+                durations.append(dur)
+                qCursor &+= dur
+                sumDur += UInt64(dur)
             }
-            let avg = UInt32(max(1, sumDur / UInt64(count - 1)))
-            durations.append(avg)
+            let avgSteps = max(1, (sumDur / UInt64(count - 1) + UInt64(frameQuantum / 2)) / UInt64(frameQuantum))
+            durations.append(UInt32(min(4, avgSteps)) * frameQuantum)
         }
         let totalDuration: UInt32 = durations.reduce(0) { $0 &+ $1 }
 
@@ -1227,6 +1298,7 @@ private final class StreamWorkerState: @unchecked Sendable {
         let orientation: LensSensorOrientation
         let zoom: CGFloat
         let aspectRatio: CameraAspectRatio
+        let isVideoMode: Bool
         let isRecording: Bool
         let isRecordingPaused: Bool
         let evBias: Double
@@ -1244,6 +1316,7 @@ private final class StreamWorkerState: @unchecked Sendable {
     private var orientation: LensSensorOrientation = .rearMain90CW
     private var zoom: CGFloat = 1.0
     private var aspectRatio: CameraAspectRatio = .fourByThree
+    private var isVideoMode: Bool = false
     private var isRecording: Bool = false
     private var isRecordingPaused: Bool = false
     private var evBias: Double = 0.0
@@ -1280,6 +1353,12 @@ private final class StreamWorkerState: @unchecked Sendable {
     func setAspectRatio(_ ratio: CameraAspectRatio) {
         lock.lock()
         aspectRatio = ratio
+        lock.unlock()
+    }
+
+    func setVideoMode(_ video: Bool) {
+        lock.lock()
+        isVideoMode = video
         lock.unlock()
     }
 
@@ -1326,6 +1405,7 @@ private final class StreamWorkerState: @unchecked Sendable {
             orientation: orientation,
             zoom: zoom,
             aspectRatio: aspectRatio,
+            isVideoMode: isVideoMode,
             isRecording: isRecording,
             isRecordingPaused: isRecordingPaused,
             evBias: evBias,
@@ -1595,7 +1675,7 @@ private final class FastBayerISP {
         curGain = 4
     }
 
-    func stepAutoExposure(meanLuma: Double, evBias: Double, mode: Int32) {
+    func stepAutoExposure(meanLuma: Double, evBias: Double, mode: Int32, preferFastShutter: Bool = false) {
         let target = 270.0 * pow(2.0, max(-2.0, min(2.0, evBias)))
         let luma = max(4.0, meanLuma)
         let ratio = target / luma
@@ -1606,7 +1686,10 @@ private final class FastBayerISP {
         switch mode {
         case 1: maxExp = 820.0   // OV20B40 720p
         case 3: maxExp = 2200.0  // SC202V 1600x1200
-        default: maxExp = 6200.0 // S5KHM6 1080p dynamic VTS up to 33.3 ms / 30 FPS (4x brighter indoors)
+        default:
+            // In Video mode cap shutter at ~1/60s (3100 lines -> 60 FPS sensor cadence, 2x less motion blur/jello);
+            // in Photo mode allow full 33.3 ms (6200 lines) for cleaner low-light stills.
+            maxExp = preferFastShutter ? 3100.0 : 6200.0
         }
 
         // Damped update to avoid oscillation
