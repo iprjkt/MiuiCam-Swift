@@ -1029,13 +1029,13 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         guard pbSt == kCVReturnSuccess, let testPB = pb else { return false }
 
         var encodedOK = false
-        let encSt = VTCompressionSessionEncodeFrameWithOutputHandler(
+        let encSt = VTCompressionSessionEncodeFrame(
             s,
-            testPB,
-            .zero,
-            CMTime(value: 1, timescale: 30),
-            nil,
-            nil
+            imageBuffer: testPB,
+            presentationTimeStamp: .zero,
+            duration: CMTime(value: 1, timescale: 30),
+            frameProperties: nil,
+            infoFlagsOut: nil
         ) { status, _, sampleBuffer in
             if status == noErr && sampleBuffer != nil {
                 encodedOK = true
