@@ -1,13 +1,11 @@
 import AVFoundation
 import CoreGraphics
 import CoreMedia
-import CoreVideo
 import Darwin
 import Foundation
 import Photos
 import SwiftUI
 import UIKit
-import VideoToolbox
 
 /// Wire contract between `MiuiCam-Swift` and optional `mtkcamd` userspace ISP daemon.
 /// When `/dev/mtkcam0` is present directly (HakiOS MT6789 M3 kernel driver), `MtkCameraHALBridge`
@@ -542,20 +540,42 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
                 let req = PHAssetCreationRequest.forAsset()
                 req.addResource(with: .video, fileURL: url, options: opts)
             }
+            Self.appendVideoDebugLog("Photos import OK: \(url.lastPathComponent)")
             return true
         } catch {
+            Self.appendVideoDebugLog("PHPhotoLibrary video import error: \(error.localizedDescription)")
             if UIVideoAtPathIsCompatibleWithSavedPhotosAlbum(url.path) {
                 DispatchQueue.main.async {
                     UISaveVideoAtPathToSavedPhotosAlbum(url.path, nil, nil, nil)
                 }
+                Self.appendVideoDebugLog("Fallback UISaveVideoAtPathToSavedPhotosAlbum dispatched")
                 return true
             }
+            Self.appendVideoDebugLog("UIVideoAtPathIsCompatibleWithSavedPhotosAlbum returned false for \(url.lastPathComponent)")
             return false
+        }
+    }
+
+    nonisolated fileprivate static func appendVideoDebugLog(_ message: String) {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("MiuiCam", isDirectory: true)
+            ?? URL(fileURLWithPath: "/private/var/tmp/MiuiCam", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let logURL = dir.appendingPathComponent("video_debug.log")
+        let line = "[\(Int(Date().timeIntervalSince1970))] \(message)\n"
+        if let data = line.data(using: .utf8) {
+            if let fh = try? FileHandle(forWritingTo: logURL) {
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: data)
+                try? fh.close()
+            } else {
+                try? data.write(to: logURL, options: .atomic)
+            }
         }
     }
 }
 
-// MARK: - HakiOS-Safe Video Recorder (AVAssetWriter: H.264 MP4 with automatic Motion-JPEG MOV fallback)
+// MARK: - Pure-Swift QuickTime Motion-JPEG (.mov) Video Recorder (Zero VideoToolbox / AppleAVE Dependency)
 
 private final class MtkVideoRecorder: @unchecked Sendable {
     struct FinishResult {
@@ -576,26 +596,25 @@ private final class MtkVideoRecorder: @unchecked Sendable {
     private var totalPausedNs: UInt64 = 0
 
     // Accessed exclusively on `videoQueue`
-    private var writer: AVAssetWriter?
-    private var videoInput: AVAssetWriterInput?
-    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var fileHandle: FileHandle?
     private var outputURL: URL?
-    private var usingH264: Bool = false
+    private var ftypByteLength: UInt64 = 0
+    private var mdatPayloadBytes: UInt64 = 0
     private var videoWidth: Int = 0
     private var videoHeight: Int = 0
-    private var targetBitrate: Int = 5_000_000
+    private var jpegQuality: CGFloat = 0.78
     private var startWallNs: UInt64 = 0
-    private var lastPTS: CMTime = .invalid
-    private var framesWritten: Int = 0
+    private var frameOffsets: [UInt64] = []
+    private var frameSizes: [UInt32] = []
+    private var frameTimes600: [UInt32] = []
     private var firstThumbnail: CGImage?
-    private var cachedH264Available: Bool?
 
     func beginRecording(aspectRatio: CameraAspectRatio, quality: VideoQualityPreset) {
-        let bitrate: Int
+        let q: CGFloat
         switch quality {
-        case .hd720p30: bitrate = 3_500_000
-        case .fhd1080p30: bitrate = 5_500_000
-        case .fhd1080p60: bitrate = 8_000_000
+        case .hd720p30: q = 0.72
+        case .fhd1080p30: q = 0.78
+        case .fhd1080p60: q = 0.82
         }
         _ = aspectRatio
 
@@ -609,12 +628,14 @@ private final class MtkVideoRecorder: @unchecked Sendable {
 
         videoQueue.async { [weak self] in
             guard let self else { return }
-            self.cleanupWriter(deleteFile: true)
-            self.targetBitrate = bitrate
+            self.cleanupFile(deleteFile: true)
+            self.jpegQuality = q
             self.startWallNs = 0
-            self.lastPTS = .invalid
-            self.framesWritten = 0
+            self.frameOffsets.removeAll(keepingCapacity: true)
+            self.frameSizes.removeAll(keepingCapacity: true)
+            self.frameTimes600.removeAll(keepingCapacity: true)
             self.firstThumbnail = nil
+            MtkCameraHALBridge.appendVideoDebugLog("beginRecording quality=\(quality.rawValue)")
         }
     }
 
@@ -642,11 +663,11 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         lock.unlock()
 
         videoQueue.async { [weak self] in
-            self?.cleanupWriter(deleteFile: true)
+            self?.cleanupFile(deleteFile: true)
         }
     }
 
-    /// Non-blocking frame handoff from `/dev/mtkcam0` stream loop; skips frame if encoder is busy.
+    /// Non-blocking frame handoff from `/dev/mtkcam0` stream loop; drops frame if JPEG encoder is busy.
     func enqueueFrame(cg: CGImage, zoom: CGFloat, aspect: CameraAspectRatio) {
         lock.lock()
         guard isActive, !isPaused, !isEncodingFrame else {
@@ -694,59 +715,84 @@ private final class MtkVideoRecorder: @unchecked Sendable {
                     return
                 }
 
-                // If user tapped stop very quickly before any frame arrived, write 2 frames from fallback
-                if self.framesWritten == 0, let fb = fallbackFrame {
+                // Ensure even a very quick tap-record produces at least 2 valid frames
+                if self.frameSizes.isEmpty, let fb = fallbackFrame {
                     let t0 = DispatchTime.now().uptimeNanoseconds
                     self.appendFrameOnQueue(cg: fb, zoom: zoom, aspect: aspect, captureNs: t0, pausedNs: pausedNs)
                     self.appendFrameOnQueue(cg: fb, zoom: zoom, aspect: aspect, captureNs: t0 + 100_000_000, pausedNs: pausedNs)
                 }
 
-                guard let writer = self.writer,
-                      let input = self.videoInput,
+                guard let fh = self.fileHandle,
                       let url = self.outputURL,
-                      self.framesWritten > 0 else {
-                    self.cleanupWriter(deleteFile: true)
+                      !self.frameSizes.isEmpty else {
+                    MtkCameraHALBridge.appendVideoDebugLog("finishRecording failed: no frames written")
+                    self.cleanupFile(deleteFile: true)
                     cont.resume(returning: nil)
                     return
                 }
 
-                let codecLabel = self.usingH264 ? "H.264" : "MOV"
-                let count = self.framesWritten
+                let frameCount = self.frameSizes.count
                 let thumb = self.firstThumbnail
 
-                if writer.status == .writing {
-                    input.markAsFinished()
-                    writer.finishWriting { [weak self] in
-                        let ok = (writer.status == .completed)
-                        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                        self?.videoQueue.async {
-                            self?.writer = nil
-                            self?.videoInput = nil
-                            self?.adaptor = nil
-                            self?.outputURL = nil
-                        }
-                        if ok && fileSize > 0 {
-                            cont.resume(returning: FinishResult(
-                                url: url,
-                                codecLabel: codecLabel,
-                                frameCount: count,
-                                thumbnail: thumb
-                            ))
-                        } else {
-                            try? FileManager.default.removeItem(at: url)
-                            cont.resume(returning: nil)
-                        }
+                do {
+                    // 1. Patch `wide` + `mdat` header (32-bit standard or 64-bit extended if >= 4 GiB)
+                    let mdatSize32 = 8 &+ self.mdatPayloadBytes
+                    if mdatSize32 < 0xFFFF_FF00 {
+                        try fh.seek(toOffset: self.ftypByteLength + 8)
+                        var szBE = UInt32(mdatSize32).bigEndian
+                        try fh.write(contentsOf: Data(bytes: &szBE, count: 4))
+                    } else {
+                        try fh.seek(toOffset: self.ftypByteLength)
+                        var extHdr = Data()
+                        Self.appendBE32(&extHdr, 1)
+                        extHdr.append(contentsOf: "mdat".utf8)
+                        Self.appendBE64(&extHdr, 16 &+ self.mdatPayloadBytes)
+                        try fh.write(contentsOf: extHdr)
                     }
-                } else {
-                    self.cleanupWriter(deleteFile: true)
+
+                    // 2. Append QuickTime `moov` atom at end of file
+                    let moov = Self.buildMoovAtom(
+                        width: self.videoWidth,
+                        height: self.videoHeight,
+                        offsets: self.frameOffsets,
+                        sizes: self.frameSizes,
+                        times600: self.frameTimes600
+                    )
+                    _ = try fh.seekToEnd()
+                    try fh.write(contentsOf: moov)
+                    try fh.synchronize()
+                    try fh.close()
+
+                    self.fileHandle = nil
+                    self.outputURL = nil
+
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                    let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    MtkCameraHALBridge.appendVideoDebugLog(
+                        "finishRecording OK: \(url.lastPathComponent) \(self.videoWidth)x\(self.videoHeight) frames=\(frameCount) bytes=\(fileSize)"
+                    )
+
+                    if fileSize > 0 {
+                        cont.resume(returning: FinishResult(
+                            url: url,
+                            codecLabel: "MOV",
+                            frameCount: frameCount,
+                            thumbnail: thumb
+                        ))
+                    } else {
+                        try? FileManager.default.removeItem(at: url)
+                        cont.resume(returning: nil)
+                    }
+                } catch {
+                    MtkCameraHALBridge.appendVideoDebugLog("finishRecording I/O error: \(error.localizedDescription)")
+                    self.cleanupFile(deleteFile: true)
                     cont.resume(returning: nil)
                 }
             }
         }
     }
 
-    // MARK: - Private Encoding Helpers (videoQueue only)
+    // MARK: - Private Pure-Swift QuickTime MJPEG Muxer Helpers (videoQueue only)
 
     private func appendFrameOnQueue(
         cg: CGImage,
@@ -755,226 +801,108 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         captureNs: UInt64,
         pausedNs: UInt64
     ) {
-        if writer == nil {
+        if fileHandle == nil {
             let dims = Self.computeOutputSize(from: cg, aspect: aspect)
-            let canH264: Bool
-            if let cached = cachedH264Available {
-                canH264 = cached
-            } else {
-                let probed = Self.probeH264Encoder(width: dims.width, height: dims.height)
-                cachedH264Available = probed
-                canH264 = probed
-            }
-
-            if !setupWriter(width: dims.width, height: dims.height, useH264: canH264) {
-                // Immediate fallback to Motion-JPEG QuickTime MOV if H.264 writer init failed
-                if canH264 {
-                    cachedH264Available = false
-                    guard setupWriter(width: dims.width, height: dims.height, useH264: false) else { return }
-                } else {
-                    return
-                }
-            }
+            guard openOutputFile(width: dims.width, height: dims.height) else { return }
             startWallNs = captureNs
-            lastPTS = .invalid
         }
 
-        guard let writer, let input = videoInput, let adaptor else { return }
-        if writer.status == .failed {
-            // Self-healing runtime fallback: if H.264 failed on the first frame (e.g. missing AppleAVE on HakiOS),
-            // cleanly switch to Motion-JPEG MOV so recording succeeds without losing the clip.
-            if usingH264 && framesWritten == 0 {
-                cachedH264Available = false
-                let w = videoWidth
-                let h = videoHeight
-                cleanupWriter(deleteFile: true)
-                if setupWriter(width: w, height: h, useH264: false) {
-                    startWallNs = captureNs
-                    lastPTS = .invalid
-                    appendFrameOnQueue(cg: cg, zoom: zoom, aspect: aspect, captureNs: captureNs, pausedNs: pausedNs)
-                }
-            }
+        guard let fh = fileHandle else { return }
+        guard let rendered = Self.renderVideoFrame(cg, targetWidth: videoWidth, targetHeight: videoHeight, zoom: zoom),
+              let jpegData = UIImage(cgImage: rendered).jpegData(compressionQuality: jpegQuality),
+              !jpegData.isEmpty else {
             return
         }
-        guard writer.status == .writing, input.isReadyForMoreMediaData else { return }
 
-        guard let cropped = Self.cropForVideo(cg, targetWidth: videoWidth, targetHeight: videoHeight, zoom: zoom),
-              let pb = makePixelBuffer(from: cropped, adaptor: adaptor) else {
+        let offset = ftypByteLength + 16 + mdatPayloadBytes
+        do {
+            try fh.write(contentsOf: jpegData)
+        } catch {
+            MtkCameraHALBridge.appendVideoDebugLog("write frame error: \(error.localizedDescription)")
             return
         }
 
         let elapsedNs: UInt64 = (captureNs > startWallNs + pausedNs) ? (captureNs - startWallNs - pausedNs) : 0
-        var pts = CMTime(value: Int64((elapsedNs * 600) / 1_000_000_000), timescale: 600)
-        if lastPTS.isValid && pts <= lastPTS {
-            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 600))
+        var t600 = UInt32(min(UInt64(UInt32.max - 1), (elapsedNs * 600) / 1_000_000_000))
+        if let prev = frameTimes600.last, t600 <= prev {
+            t600 = prev &+ 1
         }
 
-        if adaptor.append(pb, withPresentationTime: pts) {
-            if firstThumbnail == nil {
-                firstThumbnail = cropped
-            }
-            lastPTS = pts
-            framesWritten += 1
-        } else if usingH264 && framesWritten == 0 {
-            cachedH264Available = false
-            let w = videoWidth
-            let h = videoHeight
-            cleanupWriter(deleteFile: true)
-            if setupWriter(width: w, height: h, useH264: false) {
-                startWallNs = captureNs
-                lastPTS = .invalid
-                appendFrameOnQueue(cg: cg, zoom: zoom, aspect: aspect, captureNs: captureNs, pausedNs: pausedNs)
-            }
+        if firstThumbnail == nil {
+            firstThumbnail = rendered
         }
+        frameOffsets.append(offset)
+        frameSizes.append(UInt32(jpegData.count))
+        frameTimes600.append(t600)
+        mdatPayloadBytes &+= UInt64(jpegData.count)
     }
 
-    private func setupWriter(width: Int, height: Int, useH264: Bool) -> Bool {
+    private func openOutputFile(width: Int, height: Int) -> Bool {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
             .appendingPathComponent("MiuiCam", isDirectory: true)
             ?? URL(fileURLWithPath: "/private/var/tmp/MiuiCam", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let ms = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-        let ext = useH264 ? "mp4" : "mov"
-        let url = dir.appendingPathComponent("VID_\(ms).\(ext)")
+        let url = dir.appendingPathComponent("VID_\(ms).mov")
         try? FileManager.default.removeItem(at: url)
+        FileManager.default.createFile(atPath: url.path, contents: nil)
 
-        let fileType: AVFileType = useH264 ? .mp4 : .mov
-        guard let newWriter = try? AVAssetWriter(outputURL: url, fileType: fileType) else {
+        guard let fh = try? FileHandle(forWritingTo: url) else {
+            MtkCameraHALBridge.appendVideoDebugLog("openOutputFile failed for \(url.path)")
             return false
         }
 
-        let videoSettings: [String: Any]
-        if useH264 {
-            videoSettings = [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-                AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: targetBitrate,
-                    AVVideoExpectedSourceFrameRateKey: 30,
-                    AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel
-                ]
-            ]
-        } else {
-            // Pure CPU ImageIO Motion-JPEG in QuickTime MOV — universally playable in iOS Photos & AVPlayer
-            videoSettings = [
-                AVVideoCodecKey: AVVideoCodecType.jpeg,
-                AVVideoWidthKey: width,
-                AVVideoHeightKey: height,
-                AVVideoCompressionPropertiesKey: [
-                    AVVideoQualityKey: 0.80
-                ]
-            ]
-        }
+        // QuickTime `ftyp` atom: major='qt  ', minor=0x00000200, compatible=['qt  ']
+        var ftypPayload = Data()
+        ftypPayload.append(contentsOf: "qt  ".utf8)
+        Self.appendBE32(&ftypPayload, 0x0000_0200)
+        ftypPayload.append(contentsOf: "qt  ".utf8)
+        let ftyp = Self.makeAtom("ftyp", payload: ftypPayload)
 
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-        input.expectsMediaDataInRealTime = true
-        guard newWriter.canAdd(input) else {
-            return false
-        }
-        newWriter.add(input)
+        // 16-byte `wide` + `mdat` placeholder (standard Apple QuickTime layout)
+        var placeholder = Data()
+        Self.appendBE32(&placeholder, 8)
+        placeholder.append(contentsOf: "wide".utf8)
+        Self.appendBE32(&placeholder, 8)
+        placeholder.append(contentsOf: "mdat".utf8)
 
-        let pixelAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
-            kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
-        ]
-        let newAdaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input,
-            sourcePixelBufferAttributes: pixelAttrs
-        )
-
-        guard newWriter.startWriting(), newWriter.status == .writing else {
+        do {
+            try fh.write(contentsOf: ftyp)
+            try fh.write(contentsOf: placeholder)
+        } catch {
+            try? fh.close()
             try? FileManager.default.removeItem(at: url)
+            MtkCameraHALBridge.appendVideoDebugLog("header write failed: \(error.localizedDescription)")
             return false
         }
-        newWriter.startSession(atSourceTime: .zero)
 
-        self.writer = newWriter
-        self.videoInput = input
-        self.adaptor = newAdaptor
+        self.fileHandle = fh
         self.outputURL = url
-        self.usingH264 = useH264
+        self.ftypByteLength = UInt64(ftyp.count)
+        self.mdatPayloadBytes = 0
         self.videoWidth = width
         self.videoHeight = height
         return true
     }
 
-    private func cleanupWriter(deleteFile: Bool) {
-        if let w = writer, w.status == .writing {
-            w.cancelWriting()
+    private func cleanupFile(deleteFile: Bool) {
+        if let fh = fileHandle {
+            try? fh.close()
         }
         if deleteFile, let url = outputURL {
             try? FileManager.default.removeItem(at: url)
         }
-        writer = nil
-        videoInput = nil
-        adaptor = nil
+        fileHandle = nil
         outputURL = nil
-        framesWritten = 0
+        mdatPayloadBytes = 0
+        frameOffsets.removeAll(keepingCapacity: true)
+        frameSizes.removeAll(keepingCapacity: true)
+        frameTimes600.removeAll(keepingCapacity: true)
     }
 
-    private func makePixelBuffer(from cg: CGImage, adaptor: AVAssetWriterInputPixelBufferAdaptor) -> CVPixelBuffer? {
-        var pbOpt: CVPixelBuffer?
-        if let pool = adaptor.pixelBufferPool {
-            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOpt)
-        }
-        if pbOpt == nil {
-            let attrs: [String: Any] = [
-                kCVPixelBufferCGImageCompatibilityKey as String: true,
-                kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
-            ]
-            CVPixelBufferCreate(
-                kCFAllocatorDefault,
-                videoWidth,
-                videoHeight,
-                kCVPixelFormatType_32BGRA,
-                attrs as CFDictionary,
-                &pbOpt
-            )
-        }
-        guard let pb = pbOpt else { return nil }
-        CVPixelBufferLockBaseAddress(pb, [])
-        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
-
-        guard let baseAddr = CVPixelBufferGetBaseAddress(pb) else { return nil }
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
-        guard let ctx = CGContext(
-            data: baseAddr,
-            width: videoWidth,
-            height: videoHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
-        }
-        ctx.interpolationQuality = .medium
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: videoWidth, height: videoHeight))
-        return pb
-    }
-
-    private static func computeOutputSize(from cg: CGImage, aspect: CameraAspectRatio) -> (width: Int, height: Int) {
-        var cw = CGFloat(cg.width)
-        var ch = CGFloat(cg.height)
-        if let ratio = aspect.portraitHeightToWidth {
-            if ch / cw > ratio {
-                ch = cw * ratio
-            } else {
-                cw = ch / ratio
-            }
-        }
-        let w = max(64, Int(cw) & ~1)
-        let h = max(64, Int(ch) & ~1)
-        return (w, h)
-    }
-
-    private static func cropForVideo(_ cg: CGImage, targetWidth: Int, targetHeight: Int, zoom: CGFloat) -> CGImage? {
+    /// Crops to active video aspect + live zoom and renders into exact constant `(targetWidth, targetHeight)`.
+    private static func renderVideoFrame(_ cg: CGImage, targetWidth: Int, targetHeight: Int, zoom: CGFloat) -> CGImage? {
         let w = CGFloat(cg.width)
         let h = CGFloat(cg.height)
         let targetRatio = CGFloat(targetHeight) / max(1.0, CGFloat(targetWidth))
@@ -994,56 +922,288 @@ private final class MtkVideoRecorder: @unchecked Sendable {
             width: min(w, ceil(cw)),
             height: min(h, ceil(ch))
         )
-        return cg.cropping(to: rect) ?? cg
+        let cropped = cg.cropping(to: rect) ?? cg
+
+        // Fast path if dimensions already match target exactly
+        if cropped.width == targetWidth && cropped.height == targetHeight {
+            return cropped
+        }
+
+        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: targetWidth * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else {
+            return cropped
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        return ctx.makeImage() ?? cropped
     }
 
-    private static func probeH264Encoder(width: Int, height: Int) -> Bool {
-        let w = max(64, width & ~1)
-        let h = max(64, height & ~1)
-        var session: VTCompressionSession?
-        let st = VTCompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            width: Int32(w),
-            height: Int32(h),
-            codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: nil,
-            refcon: nil,
-            compressionSessionOut: &session
-        )
-        guard st == noErr, let s = session else { return false }
-        defer { VTCompressionSessionInvalidate(s) }
-        guard VTCompressionSessionPrepareToEncodeFrames(s) == noErr else { return false }
-
-        var pb: CVPixelBuffer?
-        let pbSt = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            w,
-            h,
-            kCVPixelFormatType_32BGRA,
-            nil,
-            &pb
-        )
-        guard pbSt == kCVReturnSuccess, let testPB = pb else { return false }
-
-        var encodedOK = false
-        let encSt = VTCompressionSessionEncodeFrame(
-            s,
-            imageBuffer: testPB,
-            presentationTimeStamp: .zero,
-            duration: CMTime(value: 1, timescale: 30),
-            frameProperties: nil,
-            infoFlagsOut: nil
-        ) { status, _, sampleBuffer in
-            if status == noErr && sampleBuffer != nil {
-                encodedOK = true
+    private static func computeOutputSize(from cg: CGImage, aspect: CameraAspectRatio) -> (width: Int, height: Int) {
+        var cw = CGFloat(cg.width)
+        var ch = CGFloat(cg.height)
+        if let ratio = aspect.portraitHeightToWidth {
+            if ch / cw > ratio {
+                ch = cw * ratio
+            } else {
+                cw = ch / ratio
             }
         }
-        guard encSt == noErr else { return false }
-        let compSt = VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
-        return compSt == noErr && encodedOK
+        let w = max(64, Int(cw) & ~1)
+        let h = max(64, Int(ch) & ~1)
+        return (w, h)
+    }
+
+    // MARK: - Spec-Compliant QuickTime `moov` Builder (`Photo - JPEG`)
+
+    private static func buildMoovAtom(
+        width: Int,
+        height: Int,
+        offsets: [UInt64],
+        sizes: [UInt32],
+        times600: [UInt32]
+    ) -> Data {
+        let timescale: UInt32 = 600
+        let count = sizes.count
+
+        // Compute per-frame durations in 600 Hz ticks from real capture timestamps
+        var durations: [UInt32] = []
+        durations.reserveCapacity(count)
+        if count == 1 {
+            durations.append(30) // 50ms fallback
+        } else {
+            var sumDur: UInt64 = 0
+            for i in 0..<(count - 1) {
+                let dt = times600[i + 1] > times600[i] ? (times600[i + 1] - times600[i]) : 1
+                let clamped = max(1, min(600, dt))
+                durations.append(clamped)
+                sumDur += UInt64(clamped)
+            }
+            let avg = UInt32(max(1, sumDur / UInt64(count - 1)))
+            durations.append(avg)
+        }
+        let totalDuration: UInt32 = durations.reduce(0) { $0 &+ $1 }
+
+        // QuickTime epoch: seconds since 1904-01-01 00:00:00 UTC
+        let qtEpochSec = Date().timeIntervalSince1970 + 2_082_844_800.0
+        let qtTime: UInt32 = qtEpochSec > 0 ? UInt32(min(Double(UInt32.max), qtEpochSec)) : 0
+
+        var identityMatrix = Data()
+        let matrixVals: [UInt32] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000]
+        for v in matrixVals { appendBE32(&identityMatrix, v) }
+
+        // mvhd
+        var mvhdP = Data()
+        appendBE32(&mvhdP, 0) // version + flags
+        appendBE32(&mvhdP, qtTime)
+        appendBE32(&mvhdP, qtTime)
+        appendBE32(&mvhdP, timescale)
+        appendBE32(&mvhdP, totalDuration)
+        appendBE32(&mvhdP, 0x0001_0000) // rate 1.0
+        appendBE16(&mvhdP, 0x0100)      // volume 1.0
+        mvhdP.append(Data(count: 10))   // reserved
+        mvhdP.append(identityMatrix)
+        mvhdP.append(Data(count: 24))   // pre_defined
+        appendBE32(&mvhdP, 2)           // next_track_ID
+        let mvhd = makeAtom("mvhd", payload: mvhdP)
+
+        // tkhd (flags=0x00000F: enabled | in_movie | in_preview | in_poster)
+        var tkhdP = Data()
+        appendBE32(&tkhdP, 0x0000_000F)
+        appendBE32(&tkhdP, qtTime)
+        appendBE32(&tkhdP, qtTime)
+        appendBE32(&tkhdP, 1) // track_ID
+        appendBE32(&tkhdP, 0) // reserved
+        appendBE32(&tkhdP, totalDuration)
+        tkhdP.append(Data(count: 8)) // reserved
+        appendBE16(&tkhdP, 0) // layer
+        appendBE16(&tkhdP, 0) // alternate_group
+        appendBE16(&tkhdP, 0) // volume
+        appendBE16(&tkhdP, 0) // reserved
+        tkhdP.append(identityMatrix)
+        appendBE32(&tkhdP, UInt32(width) << 16)
+        appendBE32(&tkhdP, UInt32(height) << 16)
+        let tkhd = makeAtom("tkhd", payload: tkhdP)
+
+        // mdhd
+        var mdhdP = Data()
+        appendBE32(&mdhdP, 0)
+        appendBE32(&mdhdP, qtTime)
+        appendBE32(&mdhdP, qtTime)
+        appendBE32(&mdhdP, timescale)
+        appendBE32(&mdhdP, totalDuration)
+        appendBE16(&mdhdP, 0x55C4) // language "und"
+        appendBE16(&mdhdP, 0)      // quality
+        let mdhd = makeAtom("mdhd", payload: mdhdP)
+
+        // Media hdlr ('mhlr' / 'vide')
+        let mediaName = Array("Core Media Video".utf8)
+        var hdlrP = Data()
+        appendBE32(&hdlrP, 0)
+        hdlrP.append(contentsOf: "mhlr".utf8)
+        hdlrP.append(contentsOf: "vide".utf8)
+        appendBE32(&hdlrP, 0); appendBE32(&hdlrP, 0); appendBE32(&hdlrP, 0)
+        hdlrP.append(UInt8(mediaName.count))
+        hdlrP.append(contentsOf: mediaName)
+        let hdlr = makeAtom("hdlr", payload: hdlrP)
+
+        // vmhd
+        var vmhdP = Data()
+        appendBE32(&vmhdP, 1) // version=0, flags=1
+        appendBE16(&vmhdP, 0); appendBE16(&vmhdP, 0); appendBE16(&vmhdP, 0); appendBE16(&vmhdP, 0)
+        let vmhd = makeAtom("vmhd", payload: vmhdP)
+
+        // Data hdlr ('dhlr' / 'alis')
+        let dataName = Array("Core Media Data Handler".utf8)
+        var dhdlrP = Data()
+        appendBE32(&dhdlrP, 0)
+        dhdlrP.append(contentsOf: "dhlr".utf8)
+        dhdlrP.append(contentsOf: "alis".utf8)
+        appendBE32(&dhdlrP, 0); appendBE32(&dhdlrP, 0); appendBE32(&dhdlrP, 0)
+        dhdlrP.append(UInt8(dataName.count))
+        dhdlrP.append(contentsOf: dataName)
+        let dhdlr = makeAtom("hdlr", payload: dhdlrP)
+
+        // dinf -> dref -> alis (self-contained)
+        var alisP = Data()
+        appendBE32(&alisP, 1)
+        let alis = makeAtom("alis", payload: alisP)
+        var drefP = Data()
+        appendBE32(&drefP, 0)
+        appendBE32(&drefP, 1)
+        drefP.append(alis)
+        let dinf = makeAtom("dinf", payload: makeAtom("dref", payload: drefP))
+
+        // stsd -> 'jpeg' (Photo - JPEG) + colr ('nclc', BT.709 / SMPTE-170M)
+        var colrP = Data()
+        colrP.append(contentsOf: "nclc".utf8)
+        appendBE16(&colrP, 1); appendBE16(&colrP, 1); appendBE16(&colrP, 6)
+        let colr = makeAtom("colr", payload: colrP)
+
+        let compBytes = Array("Photo - JPEG".utf8)
+        var jpegP = Data()
+        jpegP.append(Data(count: 6))    // reserved
+        appendBE16(&jpegP, 1)           // data_reference_index
+        appendBE16(&jpegP, 0); appendBE16(&jpegP, 0) // version, revision
+        jpegP.append(contentsOf: "appl".utf8)        // vendor
+        appendBE32(&jpegP, 0)           // temporal quality
+        appendBE32(&jpegP, 512)         // spatial quality
+        appendBE16(&jpegP, UInt16(width))
+        appendBE16(&jpegP, UInt16(height))
+        appendBE32(&jpegP, 0x0048_0000) // 72 dpi H
+        appendBE32(&jpegP, 0x0048_0000) // 72 dpi V
+        appendBE32(&jpegP, 0)           // data_size
+        appendBE16(&jpegP, 1)           // frame_count
+        jpegP.append(UInt8(compBytes.count))
+        jpegP.append(contentsOf: compBytes)
+        jpegP.append(Data(count: max(0, 31 - compBytes.count)))
+        appendBE16(&jpegP, 24)          // depth
+        appendBE16(&jpegP, 0xFFFF)      // color_table_id (-1)
+        jpegP.append(colr)
+        let jpegEntry = makeAtom("jpeg", payload: jpegP)
+
+        var stsdP = Data()
+        appendBE32(&stsdP, 0)
+        appendBE32(&stsdP, 1)
+        stsdP.append(jpegEntry)
+        let stsd = makeAtom("stsd", payload: stsdP)
+
+        // stts (run-length encoded sample durations)
+        var runs: [(UInt32, UInt32)] = []
+        for d in durations {
+            if let last = runs.last, last.1 == d {
+                runs[runs.count - 1].0 += 1
+            } else {
+                runs.append((1, d))
+            }
+        }
+        var sttsP = Data()
+        appendBE32(&sttsP, 0)
+        appendBE32(&sttsP, UInt32(runs.count))
+        for (cnt, dur) in runs {
+            appendBE32(&sttsP, cnt)
+            appendBE32(&sttsP, dur)
+        }
+        let stts = makeAtom("stts", payload: sttsP)
+
+        // stsc (1 sample per chunk)
+        var stscP = Data()
+        appendBE32(&stscP, 0)
+        appendBE32(&stscP, 1)
+        appendBE32(&stscP, 1)
+        appendBE32(&stscP, 1)
+        appendBE32(&stscP, 1)
+        let stsc = makeAtom("stsc", payload: stscP)
+
+        // stsz
+        var stszP = Data()
+        appendBE32(&stszP, 0)
+        appendBE32(&stszP, 0)
+        appendBE32(&stszP, UInt32(sizes.count))
+        for s in sizes { appendBE32(&stszP, s) }
+        let stsz = makeAtom("stsz", payload: stszP)
+
+        // stco (32-bit offsets for < 4 GiB files, co64 for larger files)
+        let use64 = (offsets.last ?? 0) > UInt64(UInt32.max)
+        var chunkAtomP = Data()
+        appendBE32(&chunkAtomP, 0)
+        appendBE32(&chunkAtomP, UInt32(offsets.count))
+        if use64 {
+            for o in offsets { appendBE64(&chunkAtomP, o) }
+        } else {
+            for o in offsets { appendBE32(&chunkAtomP, UInt32(o)) }
+        }
+        let chunkAtom = makeAtom(use64 ? "co64" : "stco", payload: chunkAtomP)
+
+        var stblP = Data()
+        stblP.append(stsd); stblP.append(stts); stblP.append(stsc); stblP.append(stsz); stblP.append(chunkAtom)
+        let stbl = makeAtom("stbl", payload: stblP)
+
+        var minfP = Data()
+        minfP.append(vmhd); minfP.append(dhdlr); minfP.append(dinf); minfP.append(stbl)
+        let minf = makeAtom("minf", payload: minfP)
+
+        var mdiaP = Data()
+        mdiaP.append(mdhd); mdiaP.append(hdlr); mdiaP.append(minf)
+        let mdia = makeAtom("mdia", payload: mdiaP)
+
+        var trakP = Data()
+        trakP.append(tkhd); trakP.append(mdia)
+        let trak = makeAtom("trak", payload: trakP)
+
+        var moovP = Data()
+        moovP.append(mvhd); moovP.append(trak)
+        return makeAtom("moov", payload: moovP)
+    }
+
+    private static func makeAtom(_ fourcc: String, payload: Data) -> Data {
+        var out = Data(capacity: 8 + payload.count)
+        appendBE32(&out, UInt32(8 + payload.count))
+        out.append(contentsOf: fourcc.utf8.prefix(4))
+        out.append(payload)
+        return out
+    }
+
+    private static func appendBE16(_ data: inout Data, _ value: UInt16) {
+        var v = value.bigEndian
+        data.append(Data(bytes: &v, count: 2))
+    }
+
+    private static func appendBE32(_ data: inout Data, _ value: UInt32) {
+        var v = value.bigEndian
+        data.append(Data(bytes: &v, count: 4))
+    }
+
+    private static func appendBE64(_ data: inout Data, _ value: UInt64) {
+        var v = value.bigEndian
+        data.append(Data(bytes: &v, count: 8))
     }
 }
 
