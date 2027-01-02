@@ -40,7 +40,7 @@ public final class MtkCameraHALBridge: CameraBackendProtocol {
 
     public let capabilities = CameraBackendCapabilities(
         kind: .mtkHAL,
-        zoomPresets: [1.0, 2.0, 5.7],
+        zoomPresets: [1.0, 2.0, 3.0],
         minZoom: 1.0,
         maxZoom: 20.0,
         supportsRaw10: true,

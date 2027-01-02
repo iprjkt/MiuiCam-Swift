@@ -14,9 +14,17 @@ public final class CameraState: ObservableObject {
     @Published public var zoomExpanded: Bool = false
     @Published public var activeOverlay: CameraOverlayKind = .none
     @Published public var showExposureSlider: Bool = false
+    @Published public var showFilterTray: Bool = false
+    @Published public var selectedFilterName: String = "Original"
     @Published public var isSessionActive: Bool = false
 
-    // MARK: - Top Bar & Quick Settings (`code.json` state.quickSettings)
+    // MARK: - HyperOS Transition & Visual Config State
+    /// Heavy viewfinder blur mask active during mode / aspect / lens transitions (eliminates black flash).
+    @Published public var isSwitchingMode: Bool = false
+    /// Toggles `.ultraThinMaterial`/`.thinMaterial` frosted blur vs flat `rgba` fallback.
+    @Published public var enableLiveBlur: Bool = DesignTokens.Effects.defaultEnableLiveBlur
+
+    // MARK: - Top Bar & Quick Settings
     @Published public var flashMode: CameraFlashMode = .off
     @Published public var hdrMode: CameraHDRMode = .auto
     @Published public var aiEnabled: Bool = false
@@ -62,6 +70,7 @@ public final class CameraState: ObservableObject {
     private var focusDismissWorkItem: DispatchWorkItem?
     private var bannerDismissWorkItem: DispatchWorkItem?
     private var zoomCollapseWorkItem: DispatchWorkItem?
+    private var blurRevealWorkItem: DispatchWorkItem?
     private var countdownTask: Task<Void, Never>?
 
     public init(backend: CameraBackendProtocol) {
@@ -71,18 +80,20 @@ public final class CameraState: ObservableObject {
 
     public var latestCapture: CapturedMediaItem? { capturedItems.first }
 
-    /// Presets matching `code.json` (`photo`: [1, 2, 5.7], `video`: [1, 2, 3]).
+    /// Whether the active aspect ratio extends edge-to-edge behind BottomControls (`9:16` / `Full`).
+    public var usesTranslucentBottomChrome: Bool {
+        aspectRatio == .sixteenByNine || aspectRatio == .full
+    }
+
+    /// Presets matching real tanzanite HyperOS screenshot (`1×`, `2`, `3` for Photo & Video).
     public var activeZoomPresets: [CGFloat] {
         if position == .front || lens == .macro {
             return [1.0]
         }
-        if mode.isVideoMode {
-            return [1.0, 2.0, 3.0]
-        }
-        return [1.0, 2.0, 5.7]
+        return [1.0, 2.0, 3.0]
     }
 
-    /// Tanzanite S5KHM6 main camera supports up to 20x digital zoom in Photo modes, 6x in Video.
+    /// Tanzanite S5KHM6 main camera supports up to 20x zoom in Photo modes, 6x in Video.
     public var maxAllowedZoom: CGFloat {
         if position == .front || lens == .macro { return 2.0 }
         switch mode {
@@ -130,8 +141,23 @@ public final class CameraState: ObservableObject {
         cancelCountdown()
         stopRecordingTimer()
         cancelZoomAutoCollapse()
+        blurRevealWorkItem?.cancel()
         isSessionActive = false
         backend.stopSession()
+    }
+
+    // MARK: - HyperOS Viewfinder Blur Mask Transition (No Black Flash)
+
+    public func triggerModeBlurTransition(holdDuration: TimeInterval = 0.35) {
+        blurRevealWorkItem?.cancel()
+        isSwitchingMode = true
+        let item = DispatchWorkItem { [weak self] in
+            withAnimation(DesignTokens.Motion.blurReveal) {
+                self?.isSwitchingMode = false
+            }
+        }
+        blurRevealWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + holdDuration, execute: item)
     }
 
     // MARK: - Overlays & Zoom Dial Auto-Collapse
@@ -144,6 +170,7 @@ public final class CameraState: ObservableObject {
             } else {
                 zoomExpanded = false
                 showExposureSlider = false
+                showFilterTray = false
                 activeOverlay = .quickSettings
             }
         }
@@ -155,6 +182,7 @@ public final class CameraState: ObservableObject {
         withAnimation(DesignTokens.Motion.sheetEnter) {
             zoomExpanded = false
             showExposureSlider = false
+            showFilterTray = false
             activeOverlay = .moreModes
         }
     }
@@ -172,6 +200,7 @@ public final class CameraState: ObservableObject {
             zoomExpanded = expanded
             if expanded {
                 showExposureSlider = false
+                showFilterTray = false
                 activeOverlay = .none
             }
         }
@@ -200,13 +229,18 @@ public final class CameraState: ObservableObject {
         let changed = (newMode != mode)
         if changed {
             hapticSelection()
-            mode = newMode
-            aspectRatio = newMode.defaultAspectRatio
-            if !newMode.supportsProControls {
-                selectedProControl = nil
-            }
-            if newMode.isVideoMode && flashMode != .torch {
-                flashMode = .off
+            triggerModeBlurTransition(holdDuration: 0.35)
+            withAnimation(DesignTokens.Motion.aspectRatioMorph) {
+                mode = newMode
+                aspectRatio = newMode.defaultAspectRatio
+                showExposureSlider = false
+                showFilterTray = false
+                if !newMode.supportsProControls {
+                    selectedProControl = nil
+                }
+                if newMode.isVideoMode && flashMode != .torch {
+                    flashMode = .off
+                }
             }
             if zoomFactor > maxAllowedZoom {
                 setZoom(1.0)
@@ -229,6 +263,7 @@ public final class CameraState: ObservableObject {
     public func toggleCameraPosition() {
         guard !isRecording else { return }
         hapticLight()
+        triggerModeBlurTransition(holdDuration: 0.42)
         position = (position == .rear) ? .front : .rear
         if position == .front {
             lens = .wide
@@ -241,6 +276,7 @@ public final class CameraState: ObservableObject {
     public func toggleMacroLens() {
         guard capabilities.supportsMacroLens, position == .rear, !isRecording else { return }
         hapticSelection()
+        triggerModeBlurTransition(holdDuration: 0.40)
         lens = (lens == .macro) ? .wide : .macro
         setZoom(1.0)
         syncBackendConfiguration()
@@ -283,15 +319,16 @@ public final class CameraState: ObservableObject {
             syncBackendConfiguration()
             showTransientBanner("Video \(videoQuality.rawValue)")
         } else {
-            aspectRatio = aspectRatio.next
-            syncBackendConfiguration()
-            showTransientBanner("Aspect \(aspectRatio.rawValue)")
+            cycleAspectRatio()
         }
     }
 
     public func cycleAspectRatio() {
         hapticLight()
-        aspectRatio = aspectRatio.next
+        triggerModeBlurTransition(holdDuration: 0.35)
+        withAnimation(DesignTokens.Motion.aspectRatioMorph) {
+            aspectRatio = aspectRatio.next
+        }
         syncBackendConfiguration()
         showTransientBanner("Aspect \(aspectRatio.rawValue)")
     }
@@ -365,6 +402,13 @@ public final class CameraState: ObservableObject {
     public func handleTapToFocus(normalizedPoint: CGPoint) {
         if activeOverlay != .none {
             dismissOverlay()
+            return
+        }
+        if showFilterTray || showExposureSlider {
+            withAnimation(DesignTokens.Motion.controlToggle) {
+                showFilterTray = false
+                showExposureSlider = false
+            }
             return
         }
         hapticLight()

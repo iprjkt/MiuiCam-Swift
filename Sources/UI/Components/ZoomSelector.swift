@@ -1,13 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Collapsed Zoom Preset Pill (`code.json` overlays.whenZoomCollapsed.bottomCenter):
-/// - `surfaceFloating` capsule (`rgba(25,25,25,0.55)`), zero borders around numbers
-/// - Active text in `#FFC107` formatted `{value}×`; inactive text in `#FFFFFF` formatted `{value}`
-/// - Tap preset for immediate spring zoom (NEVER triggers arc expand on tap!)
-/// - Long press (0.2s) + horizontal drag expands into pure-SwiftUI `ZoomArcDial` (1×..20×)
+/// Collapsed HyperOS Zoom Preset Pill (`1×` `2` `3`):
+/// - Frosted dark glass pill (`HyperOSGlassSurface` respecting `enableLiveBlur`)
+/// - Active value in amber `#FFC107` with `×`, subtle dark circular fill, ZERO outline border
+/// - Inactive values in crisp white `#FFFFFF` without `×`
+/// - Tap preset for immediate spring zoom; long-press (0.2s) + horizontal drag expands full-width `ZoomArcDial`
 public struct ZoomSelector: View {
     @ObservedObject var state: CameraState
+    @Namespace private var zoomNS
     @State private var isLongDragging: Bool = false
     @State private var dragStartZoom: CGFloat = 1.0
     @State private var lastCrossedInt: Int = 1
@@ -28,15 +29,30 @@ public struct ZoomSelector: View {
                         state.setZoom(preset)
                     }
                 }) {
-                    Text(labelForPreset(preset, isSelected: isSelected))
-                        .font(isSelected ? DesignTokens.Typography.zoomActive : DesignTokens.Typography.zoomInactive)
-                        .foregroundColor(
-                            isSelected
-                                ? DesignTokens.Colors.accentActive
-                                : DesignTokens.Colors.textPrimary
-                        )
-                        .frame(minWidth: 28, minHeight: DesignTokens.ZoomPill.pillHeight)
-                        .contentShape(Rectangle())
+                    ZStack {
+                        if isSelected {
+                            Circle()
+                                .fill(DesignTokens.Colors.zoomActiveCircleFill)
+                                .frame(
+                                    width: DesignTokens.ZoomPill.activeCircleDiameter,
+                                    height: DesignTokens.ZoomPill.activeCircleDiameter
+                                )
+                                .matchedGeometryEffect(id: "zoomActiveFill", in: zoomNS)
+                        }
+
+                        Text(labelForPreset(preset, isSelected: isSelected))
+                            .font(isSelected ? DesignTokens.Typography.zoomActive : DesignTokens.Typography.zoomInactive)
+                            .foregroundColor(
+                                isSelected
+                                    ? DesignTokens.Colors.accentActive
+                                    : DesignTokens.Colors.textPrimary
+                            )
+                    }
+                    .frame(
+                        width: DesignTokens.ZoomPill.activeCircleDiameter,
+                        height: DesignTokens.ZoomPill.activeCircleDiameter
+                    )
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
             }
@@ -44,17 +60,22 @@ public struct ZoomSelector: View {
         .padding(.horizontal, DesignTokens.ZoomPill.capsuleHorizontalPadding)
         .frame(height: DesignTokens.ZoomPill.pillHeight)
         .background(
-            Capsule()
-                .fill(DesignTokens.Colors.surfaceFloating)
+            HyperOSGlassSurface(
+                shape: Capsule(),
+                enableLiveBlur: state.enableLiveBlur,
+                material: .ultraThinMaterial,
+                darkTintOpacity: 0.32,
+                fallbackColor: DesignTokens.Colors.surfaceFloating
+            )
         )
         .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.22)
+            LongPressGesture(minimumDuration: 0.20)
                 .sequenced(before: DragGesture(minimumDistance: 0))
                 .onChanged { value in
-                    // IMPORTANT: Only expand on `.second(true, ...)` (after 0.22s hold completes),
-                    // NEVER on `.first(true)` (which fires immediately on every tap down).
+                    // Only expand once 0.20s LongPress completes (`.second`), never on tap-down (`.first`).
                     switch value {
                     case .second(true, let drag):
+                        state.cancelZoomAutoCollapse()
                         if !isLongDragging {
                             beginArcDrag()
                         }
@@ -75,6 +96,7 @@ public struct ZoomSelector: View {
     }
 
     private func beginArcDrag() {
+        state.cancelZoomAutoCollapse()
         isLongDragging = true
         dragStartZoom = state.zoomFactor
         lastCrossedInt = max(1, Int(state.zoomFactor.rounded(.down)))
@@ -119,11 +141,13 @@ public struct ZoomSelector: View {
     }
 }
 
-/// Expanded Semi-Circle Zoom Arc Dial (`code.json` overlays.whenZoomExpanded.component):
-/// - Pure SwiftUI `ZStack` + rotated `Rectangle`/`Text` ticks + `Circle` backdrop (ZERO `Canvas` — 100% crash-free on HakiOS!)
-/// - Top-center `#FFC107` vertical indicator tick + `{currentZoom}×` readout below
+/// Full-Width Semi-Circular HyperOS Zoom Arc Dial matching authentic HyperOS screenshot:
+/// - Full screen width via `GeometryReader`, height `176pt` (`160..190pt`), circle radius `248pt`
+///   centered below bottom edge so the upper ~120° arc renders cleanly without clipping
+/// - Frosted dark glass arc (`HyperOSGlassSurface` behind `enableLiveBlur`) + subtle outer white rim
+/// - Pure SwiftUI `ZStack` rotated ticks (ZERO `Canvas`, 100% crash-free on HakiOS)
+/// - Top-center amber vertical tick, `{currentZoom}×`, and equivalent focal length (`24mm`..`480mm`)
 /// - Logarithmic major & minor ticks up to **20×** (Photo) / **6×** (Video)
-/// - Interactive horizontal drag with light integer-mark haptics & 1.0s auto-collapse
 public struct ZoomArcDial: View {
     @ObservedObject var state: CameraState
     @State private var dragStartZoom: CGFloat? = nil
@@ -133,10 +157,9 @@ public struct ZoomArcDial: View {
         self.state = state
     }
 
-    private let dialWidth: CGFloat = 330
-    private let dialHeight: CGFloat = 108
-    private let arcRadius: CGFloat = 200
-    private let maxHalfAngleDeg: Double = 36.0
+    private let dialHeight: CGFloat = 176
+    private let arcRadius: CGFloat = 248
+    private let maxHalfAngleDeg: Double = 58.0
 
     public var body: some View {
         let minZ = max(1.0, state.capabilities.minZoom)
@@ -146,99 +169,115 @@ public struct ZoomArcDial: View {
         let logMax = log(Double(maxZ))
         let curNorm = (log(Double(max(minZ, min(maxZ, state.zoomFactor)))) - logMin) / max(0.001, logMax - logMin)
 
-        ZStack(alignment: .bottom) {
-            // Pure SwiftUI circular arc backdrop + rotated tick ring (no Canvas / offscreen shader)
-            ZStack {
-                Circle()
-                    .fill(DesignTokens.Colors.surfaceFloating)
+        GeometryReader { geo in
+            let fullWidth = geo.size.width
+
+            ZStack(alignment: .top) {
+                // Large circular arc centered below bottom edge -> shows crisp upper ~120° dome
+                ZStack {
+                    HyperOSGlassSurface(
+                        shape: Circle(),
+                        enableLiveBlur: state.enableLiveBlur,
+                        material: .ultraThinMaterial,
+                        darkTintOpacity: 0.34,
+                        fallbackColor: DesignTokens.Colors.surfaceFloating
+                    )
                     .overlay(
                         Circle()
-                            .stroke(DesignTokens.Colors.hairlineWhite15, lineWidth: 0.75)
+                            .stroke(DesignTokens.Colors.hairlineWhite20, lineWidth: 0.85)
                     )
                     .frame(width: arcRadius * 2, height: arcRadius * 2)
 
-                // Minor ticks
-                ForEach(0...36, id: \.self) { i in
-                    let frac = Double(i) / 36.0
-                    let deg = (frac - curNorm) * (maxHalfAngleDeg * 2.0)
-                    if abs(deg) <= 40.0 {
-                        let fade = max(0.18, 1.0 - abs(deg) / 42.0)
-                        VStack {
-                            Rectangle()
-                                .fill(DesignTokens.Colors.scaleTickMinor.opacity(fade))
-                                .frame(width: 1.0, height: 8)
-                                .padding(.top, 10)
-                            Spacer()
+                    // Minor radial ticks along logarithmic arc
+                    ForEach(0...54, id: \.self) { i in
+                        let frac = Double(i) / 54.0
+                        let deg = (frac - curNorm) * (maxHalfAngleDeg * 2.0)
+                        if abs(deg) <= 56.0 {
+                            let fade = max(0.18, 1.0 - abs(deg) / 60.0)
+                            VStack {
+                                Rectangle()
+                                    .fill(DesignTokens.Colors.scaleTickMinor.opacity(fade))
+                                    .frame(width: 1.0, height: 10)
+                                    .padding(.top, 12)
+                                Spacer()
+                            }
+                            .frame(width: 10, height: arcRadius * 2)
+                            .rotationEffect(.degrees(deg))
                         }
-                        .frame(width: 10, height: arcRadius * 2)
-                        .rotationEffect(.degrees(deg))
                     }
-                }
 
-                // Major ticks + labels
-                ForEach(majors, id: \.self) { mark in
-                    let norm = (log(Double(mark)) - logMin) / max(0.001, logMax - logMin)
-                    let deg = (norm - curNorm) * (maxHalfAngleDeg * 2.0)
-                    if abs(deg) <= 38.0 {
-                        let fade = max(0.25, 1.0 - abs(deg) / 42.0)
-                        VStack(spacing: 4) {
-                            Rectangle()
-                                .fill(DesignTokens.Colors.textPrimary.opacity(fade))
-                                .frame(width: 1.6, height: 14)
-                                .padding(.top, 8)
-                            Text("\(Int(mark))")
-                                .font(DesignTokens.Typography.miSans(size: 11, weight: .semibold, monospacedDigits: true))
-                                .foregroundColor(DesignTokens.Colors.textPrimary.opacity(fade))
-                            Spacer()
+                    // Major radial ticks + white numeric labels
+                    ForEach(majors, id: \.self) { mark in
+                        let norm = (log(Double(mark)) - logMin) / max(0.001, logMax - logMin)
+                        let deg = (norm - curNorm) * (maxHalfAngleDeg * 2.0)
+                        if abs(deg) <= 54.0 {
+                            let fade = max(0.25, 1.0 - abs(deg) / 58.0)
+                            VStack(spacing: 6) {
+                                Rectangle()
+                                    .fill(DesignTokens.Colors.textPrimary.opacity(fade))
+                                    .frame(width: 1.8, height: 18)
+                                    .padding(.top, 8)
+                                Text("\(Int(mark))")
+                                    .font(DesignTokens.Typography.miSans(size: 12, weight: .semibold, monospacedDigits: true))
+                                    .foregroundColor(DesignTokens.Colors.textPrimary.opacity(fade))
+                                Spacer()
+                            }
+                            .frame(width: 34, height: arcRadius * 2)
+                            .rotationEffect(.degrees(deg))
                         }
-                        .frame(width: 30, height: arcRadius * 2)
-                        .rotationEffect(.degrees(deg))
                     }
                 }
+                .frame(width: arcRadius * 2, height: arcRadius * 2)
+                .position(x: fullWidth * 0.5, y: arcRadius + 16)
+
+                // Fixed top-center amber indicator needle + live zoom + equivalent focal length (24mm base)
+                VStack(spacing: 3) {
+                    Capsule()
+                        .fill(DesignTokens.Colors.accentActive)
+                        .frame(width: 2.5, height: 22)
+
+                    Text(formattedZoom(state.zoomFactor))
+                        .font(DesignTokens.Typography.zoomScrubTip)
+                        .foregroundColor(DesignTokens.Colors.accentActive)
+                        .padding(.top, 2)
+
+                    Text("\(Int((state.zoomFactor * 24.0).rounded()))mm")
+                        .font(DesignTokens.Typography.miSans(size: 10.5, weight: .medium, monospacedDigits: true))
+                        .foregroundColor(DesignTokens.Colors.accentActive.opacity(0.92))
+                }
+                .padding(.top, 22)
             }
-            .offset(y: arcRadius - dialHeight + 14)
-            .frame(width: dialWidth, height: dialHeight, alignment: .top)
+            .frame(width: fullWidth, height: dialHeight)
             .clipped()
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { value in
+                        state.cancelZoomAutoCollapse()
+                        if dragStartZoom == nil {
+                            dragStartZoom = state.zoomFactor
+                            lastCrossedInt = max(1, Int(state.zoomFactor.rounded(.down)))
+                        }
+                        let base = dragStartZoom ?? state.zoomFactor
+                        let startLog = log(Double(max(minZ, base)))
+                        // Dragging left increases zoom (dial rotates counter-clockwise under amber needle)
+                        let deltaLog = Double(-value.translation.width / 230.0) * (logMax - logMin)
+                        let nextZoom = CGFloat(exp(min(logMax, max(logMin, startLog + deltaLog))))
+                        state.setZoom(nextZoom)
 
-            // Fixed top-center active yellow needle + live readout below
-            VStack(spacing: 4) {
-                Capsule()
-                    .fill(DesignTokens.Colors.accentActive)
-                    .frame(width: 2.5, height: 18)
-
-                Text(formattedZoom(state.zoomFactor))
-                    .font(DesignTokens.Typography.zoomScrubTip)
-                    .foregroundColor(DesignTokens.Colors.accentActive)
-            }
-            .padding(.bottom, 12)
+                        let crossed = max(1, Int(nextZoom.rounded(.down)))
+                        if crossed != lastCrossedInt {
+                            lastCrossedInt = crossed
+                            state.hapticLight()
+                        }
+                    }
+                    .onEnded { _ in
+                        dragStartZoom = nil
+                        state.scheduleZoomAutoCollapse(delay: 1.0)
+                    }
+            )
         }
-        .frame(width: dialWidth, height: dialHeight)
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 2)
-                .onChanged { value in
-                    state.cancelZoomAutoCollapse()
-                    if dragStartZoom == nil {
-                        dragStartZoom = state.zoomFactor
-                        lastCrossedInt = max(1, Int(state.zoomFactor.rounded(.down)))
-                    }
-                    let base = dragStartZoom ?? state.zoomFactor
-                    let startLog = log(Double(max(minZ, base)))
-                    let deltaLog = Double(-value.translation.width / 220.0) * (logMax - logMin)
-                    let nextZoom = CGFloat(exp(min(logMax, max(logMin, startLog + deltaLog))))
-                    state.setZoom(nextZoom)
-
-                    let crossed = max(1, Int(nextZoom.rounded(.down)))
-                    if crossed != lastCrossedInt {
-                        lastCrossedInt = crossed
-                        state.hapticLight()
-                    }
-                }
-                .onEnded { _ in
-                    dragStartZoom = nil
-                    state.scheduleZoomAutoCollapse(delay: 1.0)
-                }
-        )
+        .frame(height: dialHeight)
     }
 
     private func formattedZoom(_ z: CGFloat) -> String {

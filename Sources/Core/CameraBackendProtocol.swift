@@ -95,22 +95,22 @@ public enum CameraMode: String, CaseIterable, Identifiable, Equatable {
         }
     }
 
-    /// Bundled HyperOS PDF icon asset name (or fallback for modes rendered via custom vector glyph).
+    /// Authentic extracted MiuiCamera.apk SVG/PDF icon asset name.
     public var iconAssetName: String {
         switch self {
-        case .pro: return "cam_mode_pro"
-        case .video: return "cam_mode_video"
-        case .photo: return "cam_mode_photo"
-        case .portrait: return "cam_mode_portrait"
-        case .night: return "cam_mode_night"
-        case .ultraHD: return "cam_mode_108mp"
-        case .panorama: return "cam_mode_pano"
-        case .documents: return "cam_mode_doc"
-        case .slowMotion: return "cam_mode_video"
-        case .timeLapse: return "cam_timer_off"
-        case .dualVideo: return "cam_mode_video"
-        case .longExposure: return "cam_mode_night"
-        case .aiWatermark: return "cam_ai_on"
+        case .pro: return DesignTokens.Icons.modePro
+        case .video: return DesignTokens.Icons.modeVideo
+        case .photo: return DesignTokens.Icons.modePhoto
+        case .portrait: return DesignTokens.Icons.modePortrait
+        case .night: return DesignTokens.Icons.modeNight
+        case .ultraHD: return DesignTokens.Icons.mode108MP
+        case .panorama: return DesignTokens.Icons.modePano
+        case .documents: return DesignTokens.Icons.modeDoc
+        case .slowMotion: return DesignTokens.Icons.modeSlowMo
+        case .timeLapse: return DesignTokens.Icons.modeTimelapse
+        case .dualVideo: return DesignTokens.Icons.modeDualVideo
+        case .longExposure: return DesignTokens.Icons.modeLongExp
+        case .aiWatermark: return DesignTokens.Icons.modeAIWatermark
         }
     }
 }
@@ -190,6 +190,16 @@ public enum CameraAspectRatio: String, CaseIterable, Equatable {
         case .sixteenByNine: return .square
         case .square: return .full
         case .full: return .fourByThree
+        }
+    }
+
+    /// Authentic extracted MiuiCamera.apk aspect ratio SVG icon asset name.
+    public var iconAssetName: String {
+        switch self {
+        case .fourByThree: return DesignTokens.Icons.ratio3_4
+        case .sixteenByNine: return DesignTokens.Icons.ratio9_16
+        case .square: return DesignTokens.Icons.ratio1_1
+        case .full: return DesignTokens.Icons.ratioFull
         }
     }
 
@@ -370,7 +380,7 @@ public struct CameraBackendCapabilities: Equatable {
     /// Default tanzanite (Redmi Note 14 4G) lens profile: S5KHM6 108MP (20x zoom) + SC202V macro.
     public static let tanzaniteDefault = CameraBackendCapabilities(
         kind: .mock,
-        zoomPresets: [1.0, 2.0, 5.7],
+        zoomPresets: [1.0, 2.0, 3.0],
         minZoom: 1.0,
         maxZoom: 20.0,
         supportsRaw10: true,

@@ -76,7 +76,9 @@ public final class AVFoundationBackend: NSObject, CameraBackendProtocol {
 
     public func setZoom(_ factor: CGFloat) {
         guard let device = currentDevice else { return }
-        let clamped = min(max(factor, device.minAvailableVideoZoomFactor), min(device.maxAvailableVideoZoomFactor, 10.0))
+        let minZ = max(1.0, device.minAvailableVideoZoomFactor)
+        let hwMax = max(minZ, min(device.activeFormat.videoMaxZoomFactor, device.maxAvailableVideoZoomFactor))
+        let clamped = min(max(factor, minZ), hwMax)
         do {
             try device.lockForConfiguration()
             device.videoZoomFactor = clamped

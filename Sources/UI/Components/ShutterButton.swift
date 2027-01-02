@@ -1,15 +1,43 @@
 import SwiftUI
 
-/// HyperOS Camera v1.1.0 Shutter Row (`code.json` bottomControls.sections.shutterRow):
-/// - Leading: `galleryThumbnail` rounded rectangle (`cornerRadius: 10`), shown in Video mode or when a capture exists
-/// - Center: `shutterButton` — `#FFFFFF` outer ring + thin black gap + `#FFFFFF` photo fill / `#FF1E1E` video fill
-/// - Trailing: `switchCameraButton` — circle `#1A1A1A` (`surfaceCircleBtn`) + `cam_flip` (`#FFFFFF`)
+/// HyperOS Camera v1.1.0 Shutter Row:
+/// - Leading: Rounded-rect gallery thumbnail (`radius: 10`), fading smoothly in Video mode (or when a photo exists)
+/// - Center: Concentric shutter with smooth `.easeInOut(duration: 0.25)` fill color morph (`#FFFFFF` <-> `#FF1E1E`)
+/// - Trailing: `#1A1A1A` circle flip camera button (`cam_flip`)
 public struct ShutterButton: View {
     @ObservedObject var state: CameraState
     @State private var isPressed: Bool = false
 
     public init(state: CameraState) {
         self.state = state
+    }
+
+    private var innerShutterColor: Color {
+        if state.countdownRemaining > 0 {
+            return DesignTokens.Colors.accentActive
+        }
+        return state.mode.isVideoMode
+            ? DesignTokens.Colors.recordRed
+            : DesignTokens.Colors.textPrimary
+    }
+
+    private var innerShutterSize: CGFloat {
+        if state.mode.isVideoMode && state.isRecording {
+            return DesignTokens.BottomDock.shutterStopSquareSize
+        }
+        return DesignTokens.BottomDock.shutterInnerPhotoDiameter
+    }
+
+    private var innerShutterRadius: CGFloat {
+        if state.mode.isVideoMode && state.isRecording {
+            return DesignTokens.BottomDock.shutterStopCornerRadius
+        }
+        return DesignTokens.BottomDock.shutterInnerPhotoDiameter * 0.5
+    }
+
+    private var showGalleryThumbnail: Bool {
+        if state.latestCapture != nil { return true }
+        return state.mode.isVideoMode && !state.isSwitchingMode
     }
 
     public var body: some View {
@@ -40,12 +68,11 @@ public struct ShutterButton: View {
         .frame(height: DesignTokens.BottomDock.shutterContainerSize)
     }
 
-    // MARK: - Center Concentric Shutter
+    // MARK: - Center Concentric Shutter with Smooth Color Morph
 
     private var shutterCore: some View {
         Button(action: { state.handleShutterPressed() }) {
             ZStack {
-                // Outer white ring (`shutterRing`)
                 Circle()
                     .stroke(
                         DesignTokens.Colors.textPrimary,
@@ -56,42 +83,19 @@ public struct ShutterButton: View {
                         height: DesignTokens.BottomDock.shutterOuterDiameter
                     )
 
+                // Single inner shape so fill color smoothly interpolates White <-> Red (soft pink midpoint!)
+                RoundedRectangle(cornerRadius: innerShutterRadius, style: .continuous)
+                    .fill(innerShutterColor)
+                    .frame(width: innerShutterSize, height: innerShutterSize)
+                    .scaleEffect((isPressed || state.isCapturing) && !state.isRecording ? 0.88 : 1.0)
+                    .animation(DesignTokens.Motion.shutterColorMorph, value: state.mode.isVideoMode)
+                    .animation(DesignTokens.Motion.controlToggle, value: state.isRecording)
+                    .animation(DesignTokens.Motion.shutterPress, value: isPressed || state.isCapturing)
+
                 if state.countdownRemaining > 0 {
-                    Circle()
-                        .fill(DesignTokens.Colors.accentActive)
-                        .frame(
-                            width: DesignTokens.BottomDock.shutterInnerPhotoDiameter,
-                            height: DesignTokens.BottomDock.shutterInnerPhotoDiameter
-                        )
                     Text("\(state.countdownRemaining)")
                         .font(DesignTokens.Typography.miSans(size: 26, weight: .bold, monospacedDigits: true))
                         .foregroundColor(DesignTokens.Colors.canvasBlack)
-                } else if state.mode.isVideoMode {
-                    RoundedRectangle(
-                        cornerRadius: state.isRecording
-                            ? DesignTokens.BottomDock.shutterStopCornerRadius
-                            : DesignTokens.BottomDock.shutterInnerVideoDiameter * 0.5,
-                        style: .continuous
-                    )
-                    .fill(DesignTokens.Colors.recordRed)
-                    .frame(
-                        width: state.isRecording
-                            ? DesignTokens.BottomDock.shutterStopSquareSize
-                            : DesignTokens.BottomDock.shutterInnerVideoDiameter,
-                        height: state.isRecording
-                            ? DesignTokens.BottomDock.shutterStopSquareSize
-                            : DesignTokens.BottomDock.shutterInnerVideoDiameter
-                    )
-                    .animation(DesignTokens.Motion.controlToggle, value: state.isRecording)
-                } else {
-                    Circle()
-                        .fill(DesignTokens.Colors.textPrimary)
-                        .frame(
-                            width: DesignTokens.BottomDock.shutterInnerPhotoDiameter,
-                            height: DesignTokens.BottomDock.shutterInnerPhotoDiameter
-                        )
-                        .scaleEffect(isPressed || state.isCapturing ? 0.88 : 1.0)
-                        .animation(DesignTokens.Motion.shutterPress, value: isPressed || state.isCapturing)
                 }
             }
             .contentShape(Circle())
@@ -131,47 +135,46 @@ public struct ShutterButton: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(state.isRecordingPaused ? "Resume recording" : "Pause recording")
-        } else if state.latestCapture != nil || state.mode.isVideoMode {
-            Button(action: { state.showGallerySheet = true }) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous)
-                        .fill(DesignTokens.Colors.surfaceCircleBtn)
-                        .frame(
-                            width: DesignTokens.BottomDock.thumbnailDiameter,
-                            height: DesignTokens.BottomDock.thumbnailDiameter
-                        )
+        } else {
+            ZStack {
+                if showGalleryThumbnail {
+                    Button(action: { state.showGallerySheet = true }) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous)
+                                .fill(DesignTokens.Colors.surfaceCircleBtn)
+                                .frame(
+                                    width: DesignTokens.BottomDock.thumbnailDiameter,
+                                    height: DesignTokens.BottomDock.thumbnailDiameter
+                                )
 
-                    if let cg = state.latestCapture?.thumbnailImage {
-                        Image(decorative: cg, scale: 1.0)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(
-                                width: DesignTokens.BottomDock.thumbnailDiameter,
-                                height: DesignTokens.BottomDock.thumbnailDiameter
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous))
-                    } else {
-                        CamVectorIcon(
-                            DesignTokens.Icons.gallery,
-                            size: 22,
-                            color: DesignTokens.Colors.textSecondary
+                            if let cg = state.latestCapture?.thumbnailImage {
+                                Image(decorative: cg, scale: 1.0)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(
+                                        width: DesignTokens.BottomDock.thumbnailDiameter,
+                                        height: DesignTokens.BottomDock.thumbnailDiameter
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous))
+                            } else {
+                                CamVectorIcon(
+                                    DesignTokens.Icons.gallery,
+                                    size: 22,
+                                    color: DesignTokens.Colors.textSecondary
+                                )
+                            }
+                        }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous)
+                                .stroke(DesignTokens.Colors.hairlineWhite20, lineWidth: 0.75)
                         )
                     }
+                    .buttonStyle(.plain)
+                    .transition(.opacity)
+                    .accessibilityLabel("Open captured photos")
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.thumbnail, style: .continuous)
-                        .stroke(DesignTokens.Colors.hairlineWhite20, lineWidth: 0.75)
-                )
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open captured photos")
-        } else {
-            // `code.json`: photo mode hides empty gallery slot with black chrome fallback
-            Color.clear
-                .frame(
-                    width: DesignTokens.BottomDock.thumbnailDiameter,
-                    height: DesignTokens.BottomDock.thumbnailDiameter
-                )
+            .animation(DesignTokens.Motion.blurReveal, value: showGalleryThumbnail)
         }
     }
 
@@ -199,7 +202,11 @@ public struct ShutterButton: View {
             Button(action: { state.toggleCameraPosition() }) {
                 ZStack {
                     Circle()
-                        .fill(DesignTokens.Colors.surfaceCircleBtn)
+                        .fill(
+                            state.usesTranslucentBottomChrome
+                                ? DesignTokens.Colors.surfaceFloating
+                                : DesignTokens.Colors.surfaceCircleBtn
+                        )
                         .frame(
                             width: DesignTokens.BottomDock.flipButtonDiameter,
                             height: DesignTokens.BottomDock.flipButtonDiameter

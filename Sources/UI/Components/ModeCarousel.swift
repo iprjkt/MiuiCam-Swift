@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// HyperOS Camera v1.1.0 Mode Carousel (`code.json` bottomControls.sections.modeCarousel):
+/// HyperOS Camera v1.1.0 Mode Carousel:
 /// - Items: `Ultra HD`, `Video`, `Photo`, `Portrait`, `Night` (plus active More mode if selected)
-/// - Short white horizontal bar indicator (`#FFFFFF`) **above** the centered active item
+/// - Short white horizontal bar indicator (`#FFFFFF`) above centered active item
 /// - Active text `#FFC107`, inactive text `#FFFFFF` (`MiSans`)
-/// - Swipe up opens the `MoreModes` bottom sheet
+/// - Smooth horizontal spring centering `.spring(response: 0.35, dampingFraction: 0.85)`
 public struct ModeCarousel: View {
     @ObservedObject var state: CameraState
     let onOpenMoreModes: () -> Void
@@ -16,10 +16,9 @@ public struct ModeCarousel: View {
 
     public var body: some View {
         VStack(spacing: 6) {
-            // Short horizontal white indicator above centered active item (`code.json` activeIndicator)
             Button(action: onOpenMoreModes) {
                 Capsule()
-                    .fill(DesignTokens.Colors.textPrimary)
+                    .fill(DesignTokens.Colors.textPrimary.opacity(0.85))
                     .frame(
                         width: DesignTokens.ModeBar.activeBarWidth,
                         height: DesignTokens.ModeBar.activeBarHeight
@@ -45,6 +44,7 @@ public struct ModeCarousel: View {
                                             ? DesignTokens.Colors.accentActive
                                             : DesignTokens.Colors.textPrimary
                                     )
+                                    .shadow(color: Color.black.opacity(state.usesTranslucentBottomChrome ? 0.55 : 0.0), radius: 2, x: 0, y: 1)
                                     .lineLimit(1)
                                     .fixedSize()
                                     .frame(height: DesignTokens.ModeBar.rowHeight)
@@ -74,7 +74,7 @@ public struct ModeCarousel: View {
                     proxy.scrollTo(state.mode, anchor: .center)
                 }
                 .onChange(of: state.mode) { newMode in
-                    withAnimation(DesignTokens.Motion.settling) {
+                    withAnimation(DesignTokens.Motion.aspectRatioMorph) {
                         proxy.scrollTo(newMode, anchor: .center)
                     }
                 }
