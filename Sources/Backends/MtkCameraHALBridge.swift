@@ -676,11 +676,16 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         }
     }
 
-    func finishRecording(fallbackFrame: CGImage?, zoom: CGFloat, aspect: CameraAspectRatio) async -> FinishResult? {
+    private func deactivateAndReadPausedNs() -> UInt64 {
         lock.lock()
         isActive = false
         let pausedNs = totalPausedNs
         lock.unlock()
+        return pausedNs
+    }
+
+    func finishRecording(fallbackFrame: CGImage?, zoom: CGFloat, aspect: CameraAspectRatio) async -> FinishResult? {
+        let pausedNs = deactivateAndReadPausedNs()
 
         return await withCheckedContinuation { cont in
             videoQueue.async { [weak self] in
@@ -1026,11 +1031,11 @@ private final class MtkVideoRecorder: @unchecked Sendable {
         var encodedOK = false
         let encSt = VTCompressionSessionEncodeFrameWithOutputHandler(
             s,
-            imageBuffer: testPB,
-            presentationTimeStamp: .zero,
-            duration: CMTime(value: 1, timescale: 30),
-            frameProperties: nil,
-            infoFlagsOut: nil
+            testPB,
+            .zero,
+            CMTime(value: 1, timescale: 30),
+            nil,
+            nil
         ) { status, _, sampleBuffer in
             if status == noErr && sampleBuffer != nil {
                 encodedOK = true

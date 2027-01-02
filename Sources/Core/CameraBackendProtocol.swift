@@ -178,7 +178,7 @@ public enum CameraHDRMode: String, CaseIterable, Equatable {
     }
 }
 
-public enum CameraAspectRatio: String, CaseIterable, Equatable {
+public enum CameraAspectRatio: String, CaseIterable, Equatable, Sendable {
     case fourByThree = "3:4"
     case sixteenByNine = "9:16"
     case square = "1:1"
